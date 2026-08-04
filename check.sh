@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
-# Type-check Elm modules; clean the carriage-return progress noise.
+# Type-check the package (all exposed modules, with docs) and the examples
+# application; clean the carriage-return progress noise. Pass file paths to
+# check just those library modules instead.
 ELM=./node_modules/.bin/elm
+clean() { tr '\r' '\n' | grep -avE '^(Compiling|Verifying|Dependencies ready|Starting downloads|  [●○]|$)'; }
+status=0
+mkdir -p build
+
 if [ "$#" -eq 0 ]; then
-  set -- src/Graph/Runtime.elm src/Graph/Visualise.elm src/Graph/Persistence.elm src/Graph/Trace.elm src/Graph/Driver.elm src/Graph/Task.elm src/Graph/Llm.elm src/Graph/Llm/Registry.elm src/Example/Pipeline.elm src/Example/Monitor.elm src/Example/Research.elm src/Example/Host.elm src/Example/OpenAi.elm
+  $ELM make --docs=build/docs.json 2>&1 | clean
+  [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
+  (cd examples && ../node_modules/.bin/elm make src/Example/*.elm --output=/dev/null 2>&1) | clean
+  [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
+else
+  $ELM make "$@" --output=/dev/null 2>&1 | clean
+  [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
 fi
-$ELM make "$@" --output=/dev/null 2>&1 | tr '\r' '\n' | grep -avE '^(Compiling|Verifying|Dependencies ready|Starting downloads|  [●○]|$)' 
-echo "EXIT=${PIPESTATUS[0]}"
+echo "EXIT=$status"

@@ -7,12 +7,12 @@ fanned-out node. Ported pins from the old engine's `MapReduceTests`.
 -}
 
 import Expect
-import Graph
-import Graph.Channel as Channel
-import Graph.Id exposing (ExecutionId(..), GraphVersion(..))
-import Graph.Node as Node
-import Graph.Runtime as Runtime exposing (ExecutionStatus(..))
-import Graph.Task as Task
+import Superstep
+import Superstep.Channel as Channel
+import Superstep.Id exposing (ExecutionId(..), GraphVersion(..))
+import Superstep.Node as Node
+import Superstep.Runtime as Runtime exposing (ExecutionStatus(..))
+import Superstep.Task as Task
 import Json.Decode as D
 import Json.Encode as E
 import Test exposing (Test, describe, test)
@@ -124,16 +124,16 @@ gatherNode =
     Task.node Gather (\_ -> Node.complete [ SetDone ]) |> Task.build
 
 
-definition : Graph.GraphDefinition MrNode MrState MrUpdate MrEvent MrEffect
+definition : Superstep.GraphDefinition MrNode MrState MrUpdate MrEvent MrEffect
 definition =
-    Graph.empty (GraphVersion 1)
-        |> Graph.withChannels channels
-        |> Graph.addNode Split splitNode
-        |> Graph.addNode Worker workerNode
-        |> Graph.addNode Gather gatherNode
-        |> Graph.startAt Split
-        |> Graph.joinAll [ Worker ] Gather
-        |> Graph.endAt Gather
+    Superstep.empty (GraphVersion 1)
+        |> Superstep.withChannels channels
+        |> Superstep.addNode Split splitNode
+        |> Superstep.addNode Worker workerNode
+        |> Superstep.addNode Gather gatherNode
+        |> Superstep.startAt Split
+        |> Superstep.joinAll [ Worker ] Gather
+        |> Superstep.endAt Gather
 
 
 suite : Test
@@ -141,7 +141,7 @@ suite =
     describe "Dynamic fan-out (Spawn) + map-reduce join (general engine)"
         [ test "Spawn fans out N workers whose writes merge in one superstep and a join gathers all of them" <|
             \_ ->
-                case Graph.compileOrError mrKey definition of
+                case Superstep.compileOrError mrKey definition of
                     Err findings ->
                         Expect.fail (String.join "; " (List.map .message findings))
 
@@ -164,7 +164,7 @@ suite =
                                     ()
         , test "an empty fan-out still completes (no barrier is ever created for zero workers)" <|
             \_ ->
-                case Graph.compileOrError mrKey definition of
+                case Superstep.compileOrError mrKey definition of
                     Err _ ->
                         Expect.fail "graph did not compile"
 

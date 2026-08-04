@@ -7,12 +7,12 @@ RemainActive-vs-join rule, and FIFO queue determinism.
 -}
 
 import Expect
-import Graph exposing (CompiledGraph, GraphDefinition)
-import Graph.Channel as Channel
-import Graph.Id exposing (ExecutionId(..), GraphVersion(..))
-import Graph.Node as Node exposing (RuntimeEvent(..))
-import Graph.Runtime as Runtime exposing (Execution, ExecutionStatus(..), RuntimeInput(..), TraceEvent(..))
-import Graph.Task as Task
+import Superstep exposing (CompiledGraph, GraphDefinition)
+import Superstep.Channel as Channel
+import Superstep.Id exposing (ExecutionId(..), GraphVersion(..))
+import Superstep.Node as Node exposing (RuntimeEvent(..))
+import Superstep.Runtime as Runtime exposing (Execution, ExecutionStatus(..), RuntimeInput(..), TraceEvent(..))
+import Superstep.Task as Task
 import Test exposing (Test, describe, test)
 
 
@@ -49,7 +49,7 @@ channels =
 
 base : GraphDefinition String LState LUpdate LEvent LEffect
 base =
-    Graph.empty (GraphVersion 1) |> Graph.withChannels channels
+    Superstep.empty (GraphVersion 1) |> Superstep.withChannels channels
 
 
 {-| A long-lived listener: reacts to routed `Ping`s, deactivates on `Stop`.
@@ -74,7 +74,7 @@ listener =
 
                 External Arm ->
                     Node.continue []
-                        |> Node.withControl [ Node.RequestTimer (Graph.Id.TimerId "deadline") 5000 ]
+                        |> Node.withControl [ Node.RequestTimer (Superstep.Id.TimerId "deadline") 5000 ]
 
                 TimerElapsed _ ->
                     Node.continue [ Log "timeout" ]
@@ -136,7 +136,7 @@ isPong e =
 
 compileL : GraphDefinition String LState LUpdate LEvent LEffect -> Result String (CompiledGraph String LState LUpdate LEvent LEffect)
 compileL def =
-    Graph.compileOrError identity def
+    Superstep.compileOrError identity def
         |> Result.mapError (\fs -> String.join "; " (List.map .message fs))
 
 
@@ -155,11 +155,11 @@ feed graph input r =
 listenerGraph : GraphDefinition String LState LUpdate LEvent LEffect
 listenerGraph =
     base
-        |> Graph.addNode "listener" listener
-        |> Graph.startAt "listener"
-        |> Graph.route "ping" isPing "listener"
-        |> Graph.route "stop" (\e -> e == Stop) "listener"
-        |> Graph.route "arm" (\e -> e == Arm) "listener"
+        |> Superstep.addNode "listener" listener
+        |> Superstep.startAt "listener"
+        |> Superstep.route "ping" isPing "listener"
+        |> Superstep.route "stop" (\e -> e == Stop) "listener"
+        |> Superstep.route "arm" (\e -> e == Arm) "listener"
 
 
 suite : Test
@@ -222,12 +222,12 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "relay" relay
-                            |> Graph.addNode "ponger" ponger
-                            |> Graph.startAt "relay"
-                            |> Graph.startAt "ponger"
-                            |> Graph.route "ping" isPing "relay"
-                            |> Graph.route "pong" isPong "ponger"
+                            |> Superstep.addNode "relay" relay
+                            |> Superstep.addNode "ponger" ponger
+                            |> Superstep.startAt "relay"
+                            |> Superstep.startAt "ponger"
+                            |> Superstep.route "ping" isPing "relay"
+                            |> Superstep.route "pong" isPong "ponger"
                 in
                 withGraph def <|
                     \graph ->
@@ -313,15 +313,15 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "s" (Task.node "s" (\_ -> Node.complete []) |> Task.build)
-                            |> Graph.addNode "listener" listener
-                            |> Graph.addNode "b" (Task.node "b" (\_ -> Node.complete []) |> Task.build)
-                            |> Graph.addNode "d" (Task.node "d" (\_ -> Node.complete [ Log "d" ]) |> Task.build)
-                            |> Graph.startAt "s"
-                            |> Graph.fork "s" [ "listener", "b" ]
-                            |> Graph.joinAll [ "listener", "b" ] "d"
-                            |> Graph.endAt "d"
-                            |> Graph.route "stop" (\e -> e == Stop) "listener"
+                            |> Superstep.addNode "s" (Task.node "s" (\_ -> Node.complete []) |> Task.build)
+                            |> Superstep.addNode "listener" listener
+                            |> Superstep.addNode "b" (Task.node "b" (\_ -> Node.complete []) |> Task.build)
+                            |> Superstep.addNode "d" (Task.node "d" (\_ -> Node.complete [ Log "d" ]) |> Task.build)
+                            |> Superstep.startAt "s"
+                            |> Superstep.fork "s" [ "listener", "b" ]
+                            |> Superstep.joinAll [ "listener", "b" ] "d"
+                            |> Superstep.endAt "d"
+                            |> Superstep.route "stop" (\e -> e == Stop) "listener"
                 in
                 withGraph def <|
                     \graph ->
@@ -357,11 +357,11 @@ suite =
 
                     def =
                         base
-                            |> Graph.addNode "listener" listener
-                            |> Graph.addNode "killer" killer
-                            |> Graph.startAt "listener"
-                            |> Graph.startAt "killer"
-                            |> Graph.route "ping" isPing "killer"
+                            |> Superstep.addNode "listener" listener
+                            |> Superstep.addNode "killer" killer
+                            |> Superstep.startAt "listener"
+                            |> Superstep.startAt "killer"
+                            |> Superstep.route "ping" isPing "killer"
                 in
                 withGraph def <|
                     \graph ->

@@ -9,7 +9,7 @@ set -e
 cd "$(dirname "$0")"
 
 mkdir -p build/host
-./node_modules/.bin/elm make src/Example/Host.elm --output=build/host/index.html
+(cd examples && ../node_modules/.bin/elm make src/Example/Host.elm --output=../build/host/index.html)
 
 python3 mock-llm-server.py &
 MOCK_PID=$!

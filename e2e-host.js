@@ -5,7 +5,7 @@
  * Anthropic, Gemini, Bedrock Converse, Cohere and watsonx wire protocols.
  *
  * Prerequisites (what host.sh starts, plus the build):
- *   ./node_modules/.bin/elm make src/Example/Host.elm --output=build/host/index.html
+ *   (cd examples && ../node_modules/.bin/elm make src/Example/Host.elm --output=../build/host/index.html)
  *   python3 mock-llm-server.py            # port 9000
  *   python3 -m http.server 8080 --directory build/host
  *

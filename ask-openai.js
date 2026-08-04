@@ -43,8 +43,8 @@ if (!apiKey || apiKey.startsWith("sk-your-")) {
 const artifact = path.join(__dirname, "build", "openai-worker.js");
 try {
   execSync(
-    `./node_modules/.bin/elm make src/Example/OpenAi.elm --output=${JSON.stringify(artifact)}`,
-    { cwd: __dirname, stdio: ["ignore", "pipe", "pipe"] }
+    `../node_modules/.bin/elm make src/Example/OpenAi.elm --output=${JSON.stringify(artifact)}`,
+    { cwd: path.join(__dirname, "examples"), stdio: ["ignore", "pipe", "pipe"] }
   );
 } catch (err) {
   console.error(String(err.stdout || "") + String(err.stderr || ""));

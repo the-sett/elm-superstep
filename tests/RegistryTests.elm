@@ -1,6 +1,6 @@
 module RegistryTests exposing (suite)
 
-{-| Pins `Graph.Llm.Registry`: every langchain registry key resolves with
+{-| Pins `Superstep.Llm.Registry`: every langchain registry key resolves with
 full secrets, missing secrets produce errors naming what to set, and the
 model-name inference heuristics mirror langchain's
 `_attempt_infer_model_provider`.
@@ -8,8 +8,8 @@ model-name inference heuristics mirror langchain's
 
 import Dict
 import Expect
-import Graph.Llm.Api as Api
-import Graph.Llm.Registry as Registry
+import Superstep.Llm.Api as Api
+import Superstep.Llm.Registry as Registry
 import Test exposing (Test, describe, test)
 
 

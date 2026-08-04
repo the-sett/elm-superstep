@@ -1,24 +1,24 @@
 module EngineJoinTests exposing (suite)
 
 {-| The join / control-flow regression pins from the adversarial review,
-re-expressed against the general-graph engine (`Graph.Runtime`): join re-fire,
+re-expressed against the general-graph engine (`Superstep.Runtime`): join re-fire,
 diamond join keying, terminal-execution guard, `route.ended` suppression, the
 no-start deadlock, join failure policies, and the loud unsatisfiable-join
 failure. **Every pin from the old engine's `JoinFixTests` must survive here.**
 
 Node ids are plain `String`s (so `nodeKey = identity`) to keep the graphs
-terse; one-shot nodes are built with `Graph.Task` — the old model as a
+terse; one-shot nodes are built with `Superstep.Task` — the old model as a
 library.
 -}
 
 import Expect
-import Graph exposing (CompiledGraph, GraphDefinition)
-import Graph.Channel as Channel
-import Graph.Edge exposing (JoinFailurePolicy(..), JoinPolicy(..), RemainingBranchPolicy(..))
-import Graph.Id exposing (ExecutionId(..), GraphVersion(..))
-import Graph.Node as Node
-import Graph.Runtime as Runtime exposing (Execution, ExecutionStatus(..), RuntimeInput(..))
-import Graph.Task as Task
+import Superstep exposing (CompiledGraph, GraphDefinition)
+import Superstep.Channel as Channel
+import Superstep.Edge exposing (JoinFailurePolicy(..), JoinPolicy(..), RemainingBranchPolicy(..))
+import Superstep.Id exposing (ExecutionId(..), GraphVersion(..))
+import Superstep.Node as Node
+import Superstep.Runtime as Runtime exposing (Execution, ExecutionStatus(..), RuntimeInput(..))
+import Superstep.Task as Task
 import Json.Encode as E
 import Test exposing (Test, describe, test)
 
@@ -72,7 +72,7 @@ failsNode id =
 
 compileG : GraphDefinition String GState GUpdate GEvent GEffect -> Result String (CompiledGraph String GState GUpdate GEvent GEffect)
 compileG def =
-    Graph.compileOrError identity def
+    Superstep.compileOrError identity def
         |> Result.mapError (\fs -> String.join "; " (List.map .message fs))
 
 
@@ -127,14 +127,14 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "a" (pure "a" [])
-                            |> Graph.addNode "b" (waits "b")
-                            |> Graph.addNode "c" (waits "c")
-                            |> Graph.addNode "d" (pure "d" [ Hit "d" ])
-                            |> Graph.startAt "a"
-                            |> Graph.fork "a" [ "b", "c" ]
-                            |> Graph.joinAny [ "b", "c" ] "d"
-                            |> Graph.endAt "d"
+                            |> Superstep.addNode "a" (pure "a" [])
+                            |> Superstep.addNode "b" (waits "b")
+                            |> Superstep.addNode "c" (waits "c")
+                            |> Superstep.addNode "d" (pure "d" [ Hit "d" ])
+                            |> Superstep.startAt "a"
+                            |> Superstep.fork "a" [ "b", "c" ]
+                            |> Superstep.joinAny [ "b", "c" ] "d"
+                            |> Superstep.endAt "d"
                 in
                 expectRun def <|
                     \exec ->
@@ -148,18 +148,18 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "plan" (pure "plan" [])
-                            |> Graph.addNode "a1" (waits "a1")
-                            |> Graph.addNode "a2" (pure "a2" [])
-                            |> Graph.addNode "b1" (pure "b1" [])
-                            |> Graph.addNode "b2" (pure "b2" [])
-                            |> Graph.addNode "c" (pure "c" [ Hit "c" ])
-                            |> Graph.startAt "plan"
-                            |> Graph.fork "plan" [ "a1", "a2" ]
-                            |> Graph.connect "a1" "b1"
-                            |> Graph.connect "a2" "b2"
-                            |> Graph.joinAll [ "b1", "b2" ] "c"
-                            |> Graph.endAt "c"
+                            |> Superstep.addNode "plan" (pure "plan" [])
+                            |> Superstep.addNode "a1" (waits "a1")
+                            |> Superstep.addNode "a2" (pure "a2" [])
+                            |> Superstep.addNode "b1" (pure "b1" [])
+                            |> Superstep.addNode "b2" (pure "b2" [])
+                            |> Superstep.addNode "c" (pure "c" [ Hit "c" ])
+                            |> Superstep.startAt "plan"
+                            |> Superstep.fork "plan" [ "a1", "a2" ]
+                            |> Superstep.connect "a1" "b1"
+                            |> Superstep.connect "a2" "b2"
+                            |> Superstep.joinAll [ "b1", "b2" ] "c"
+                            |> Superstep.endAt "c"
                 in
                 expectRun def <|
                     \exec ->
@@ -173,14 +173,14 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "s" (pure "s" [])
-                            |> Graph.addNode "x" (pure "x" [])
-                            |> Graph.addNode "y" (pure "y" [ Hit "y" ])
-                            |> Graph.startAt "s"
-                            |> Graph.connect "s" "x"
-                            |> Graph.connect "x" "y"
-                            |> Graph.endWhen "x" (always True)
-                            |> Graph.endAt "y"
+                            |> Superstep.addNode "s" (pure "s" [])
+                            |> Superstep.addNode "x" (pure "x" [])
+                            |> Superstep.addNode "y" (pure "y" [ Hit "y" ])
+                            |> Superstep.startAt "s"
+                            |> Superstep.connect "s" "x"
+                            |> Superstep.connect "x" "y"
+                            |> Superstep.endWhen "x" (always True)
+                            |> Superstep.endAt "y"
                 in
                 expectRun def <|
                     \exec ->
@@ -188,7 +188,7 @@ suite =
                         Expect.equal 0 (countOf "y" (Runtime.currentState exec).hits)
         , test "a Cancelled execution is not resurrected by a late effect result" <|
             \_ ->
-                case compileG (base |> Graph.addNode "a" (waits "a") |> Graph.startAt "a" |> Graph.endAt "a") of
+                case compileG (base |> Superstep.addNode "a" (waits "a") |> Superstep.startAt "a" |> Superstep.endAt "a") of
                     Err message ->
                         Expect.fail message
 
@@ -223,22 +223,22 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "plan" (pure "plan" [])
-                            |> Graph.addNode "b" (failsNode "b")
-                            |> Graph.addNode "c" (pure "c" [])
-                            |> Graph.addNode "d" (pure "d" [ Hit "d" ])
-                            |> Graph.addNode "h" (pure "h" [ Hit "h" ])
-                            |> Graph.startAt "plan"
-                            |> Graph.fork "plan" [ "b", "c" ]
-                            |> Graph.joinWith
+                            |> Superstep.addNode "plan" (pure "plan" [])
+                            |> Superstep.addNode "b" (failsNode "b")
+                            |> Superstep.addNode "c" (pure "c" [])
+                            |> Superstep.addNode "d" (pure "d" [ Hit "d" ])
+                            |> Superstep.addNode "h" (pure "h" [ Hit "h" ])
+                            |> Superstep.startAt "plan"
+                            |> Superstep.fork "plan" [ "b", "c" ]
+                            |> Superstep.joinWith
                                 { sources = [ "b", "c" ]
                                 , policy = AllCompleted
                                 , failurePolicy = RouteFailuresTo "h"
                                 , remaining = LetBranchesFinish
                                 , to = "d"
                                 }
-                            |> Graph.endAt "d"
-                            |> Graph.endAt "h"
+                            |> Superstep.endAt "d"
+                            |> Superstep.endAt "h"
                 in
                 expectRun def <|
                     \exec ->
@@ -253,20 +253,20 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "plan" (pure "plan" [])
-                            |> Graph.addNode "b" (failsNode "b")
-                            |> Graph.addNode "c" (pure "c" [])
-                            |> Graph.addNode "d" (pure "d" [ Hit "d" ])
-                            |> Graph.startAt "plan"
-                            |> Graph.fork "plan" [ "b", "c" ]
-                            |> Graph.joinWith
+                            |> Superstep.addNode "plan" (pure "plan" [])
+                            |> Superstep.addNode "b" (failsNode "b")
+                            |> Superstep.addNode "c" (pure "c" [])
+                            |> Superstep.addNode "d" (pure "d" [ Hit "d" ])
+                            |> Superstep.startAt "plan"
+                            |> Superstep.fork "plan" [ "b", "c" ]
+                            |> Superstep.joinWith
                                 { sources = [ "b", "c" ]
                                 , policy = AllCompleted
                                 , failurePolicy = ContinueWithSuccesses
                                 , remaining = LetBranchesFinish
                                 , to = "d"
                                 }
-                            |> Graph.endAt "d"
+                            |> Superstep.endAt "d"
                 in
                 expectRun def <|
                     \exec ->
@@ -280,9 +280,9 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "a" (pure "a" [ Hit "a" ])
-                            |> Graph.startWith [ Graph.startWhen (\_ -> False) "a" ]
-                            |> Graph.endAt "a"
+                            |> Superstep.addNode "a" (pure "a" [ Hit "a" ])
+                            |> Superstep.startWith [ Superstep.startWhen (\_ -> False) "a" ]
+                            |> Superstep.endAt "a"
                 in
                 expectRun def <|
                     \exec ->
@@ -296,17 +296,17 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "s" (pure "s" [])
-                            |> Graph.addNode "a" (waits "a")
-                            |> Graph.addNode "b" (waits "b")
-                            |> Graph.addNode "c" (pure "c" [])
-                            |> Graph.addNode "m" (pure "m" [ Hit "m" ])
-                            |> Graph.addNode "f" (pure "f" [ Hit "f" ])
-                            |> Graph.startAt "s"
-                            |> Graph.fork "s" [ "a", "b", "c" ]
-                            |> Graph.joinAll [ "a", "b" ] "m"
-                            |> Graph.joinAny [ "m", "c" ] "f"
-                            |> Graph.endAt "f"
+                            |> Superstep.addNode "s" (pure "s" [])
+                            |> Superstep.addNode "a" (waits "a")
+                            |> Superstep.addNode "b" (waits "b")
+                            |> Superstep.addNode "c" (pure "c" [])
+                            |> Superstep.addNode "m" (pure "m" [ Hit "m" ])
+                            |> Superstep.addNode "f" (pure "f" [ Hit "f" ])
+                            |> Superstep.startAt "s"
+                            |> Superstep.fork "s" [ "a", "b", "c" ]
+                            |> Superstep.joinAll [ "a", "b" ] "m"
+                            |> Superstep.joinAny [ "m", "c" ] "f"
+                            |> Superstep.endAt "f"
                 in
                 expectRun def <|
                     \exec ->
@@ -329,13 +329,13 @@ suite =
 
                     def =
                         base
-                            |> Graph.addNode "split" split
-                            |> Graph.addNode "a" (pure "a" [])
-                            |> Graph.addNode "worker" (waitsThen "worker" [ Hit "w" ])
-                            |> Graph.addNode "dest" (pure "dest" [ Hit "dest" ])
-                            |> Graph.startAt "split"
-                            |> Graph.joinAll [ "a", "worker" ] "dest"
-                            |> Graph.endAt "dest"
+                            |> Superstep.addNode "split" split
+                            |> Superstep.addNode "a" (pure "a" [])
+                            |> Superstep.addNode "worker" (waitsThen "worker" [ Hit "w" ])
+                            |> Superstep.addNode "dest" (pure "dest" [ Hit "dest" ])
+                            |> Superstep.startAt "split"
+                            |> Superstep.joinAll [ "a", "worker" ] "dest"
+                            |> Superstep.endAt "dest"
                 in
                 expectRun def <|
                     \exec ->
@@ -346,18 +346,18 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "s" (pure "s" [])
-                            |> Graph.addNode "a" (pure "a" [])
-                            |> Graph.addNode "b" (pure "b" [])
-                            |> Graph.addNode "x" (pure "x" [])
-                            |> Graph.addNode "y" (pure "y" [])
-                            |> Graph.addNode "j" (pure "j" [ Hit "j" ])
-                            |> Graph.startAt "s"
-                            |> Graph.fork "s" [ "a", "b" ]
-                            |> Graph.fork "a" [ "x", "y" ]
-                            |> Graph.joinAll [ "b", "x" ] "j"
-                            |> Graph.endAt "y"
-                            |> Graph.endAt "j"
+                            |> Superstep.addNode "s" (pure "s" [])
+                            |> Superstep.addNode "a" (pure "a" [])
+                            |> Superstep.addNode "b" (pure "b" [])
+                            |> Superstep.addNode "x" (pure "x" [])
+                            |> Superstep.addNode "y" (pure "y" [])
+                            |> Superstep.addNode "j" (pure "j" [ Hit "j" ])
+                            |> Superstep.startAt "s"
+                            |> Superstep.fork "s" [ "a", "b" ]
+                            |> Superstep.fork "a" [ "x", "y" ]
+                            |> Superstep.joinAll [ "b", "x" ] "j"
+                            |> Superstep.endAt "y"
+                            |> Superstep.endAt "j"
                 in
                 expectRun def <|
                     \exec ->
@@ -371,20 +371,20 @@ suite =
                 let
                     def =
                         base
-                            |> Graph.addNode "s" (pure "s" [])
-                            |> Graph.addNode "a" (pure "a" [])
-                            |> Graph.addNode "bfail" (failsNode "bfail")
-                            |> Graph.addNode "d" (pure "d" [ Hit "d" ])
-                            |> Graph.startAt "s"
-                            |> Graph.fork "s" [ "a", "bfail" ]
-                            |> Graph.joinWith
+                            |> Superstep.addNode "s" (pure "s" [])
+                            |> Superstep.addNode "a" (pure "a" [])
+                            |> Superstep.addNode "bfail" (failsNode "bfail")
+                            |> Superstep.addNode "d" (pure "d" [ Hit "d" ])
+                            |> Superstep.startAt "s"
+                            |> Superstep.fork "s" [ "a", "bfail" ]
+                            |> Superstep.joinWith
                                 { sources = [ "a", "bfail" ]
                                 , policy = AnyCompleted
                                 , failurePolicy = FailFast
                                 , remaining = LetBranchesFinish
                                 , to = "d"
                                 }
-                            |> Graph.endAt "d"
+                            |> Superstep.endAt "d"
                 in
                 expectRun def <|
                     \exec ->
@@ -408,7 +408,7 @@ isFailed s =
 
 base : GraphDefinition String GState GUpdate GEvent GEffect
 base =
-    Graph.empty (GraphVersion 1) |> Graph.withChannels gChannels
+    Superstep.empty (GraphVersion 1) |> Superstep.withChannels gChannels
 
 
 expectRun : GraphDefinition String GState GUpdate GEvent GEffect -> (Execution String GState GEvent GEffect -> Expect.Expectation) -> Expect.Expectation

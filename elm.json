@@ -1,31 +1,44 @@
 {
-    "type": "application",
-    "source-directories": [
-        "src"
+    "type": "package",
+    "name": "the-sett/elm-superstep",
+    "summary": "A generic compute-graph language and pure, deterministic runtime",
+    "license": "BSD-3-Clause",
+    "version": "1.0.0",
+    "exposed-modules": [
+        "Superstep",
+        "Superstep.Id",
+        "Superstep.Channel",
+        "Superstep.Node",
+        "Superstep.Edge",
+        "Superstep.Runtime",
+        "Superstep.Task",
+        "Superstep.Driver",
+        "Superstep.Persistence",
+        "Superstep.Visualise",
+        "Superstep.Trace",
+        "Superstep.Existential",
+        "Superstep.Llm",
+        "Superstep.Llm.Types",
+        "Superstep.Llm.Wire",
+        "Superstep.Llm.Api",
+        "Superstep.Llm.OpenAiCompat",
+        "Superstep.Llm.Anthropic",
+        "Superstep.Llm.Gemini",
+        "Superstep.Llm.BedrockConverse",
+        "Superstep.Llm.Cohere",
+        "Superstep.Llm.Watsonx",
+        "Superstep.Llm.Providers",
+        "Superstep.Llm.Registry",
+        "Superstep.Llm.Mock"
     ],
-    "elm-version": "0.19.1",
+    "elm-version": "0.19.0 <= v < 0.20.0",
     "dependencies": {
-        "direct": {
-            "elm/browser": "1.0.2",
-            "elm/core": "1.0.5",
-            "elm/html": "1.0.1",
-            "elm/http": "2.0.0",
-            "elm/json": "1.1.4",
-            "elm/time": "1.0.0"
-        },
-        "indirect": {
-            "elm/bytes": "1.0.8",
-            "elm/file": "1.0.5",
-            "elm/url": "1.0.0",
-            "elm/virtual-dom": "1.0.5"
-        }
+        "elm/core": "1.0.5 <= v < 2.0.0",
+        "elm/http": "2.0.0 <= v < 3.0.0",
+        "elm/json": "1.1.4 <= v < 2.0.0",
+        "elm/time": "1.0.0 <= v < 2.0.0"
     },
     "test-dependencies": {
-        "direct": {
-            "elm-explorations/test": "2.2.1"
-        },
-        "indirect": {
-            "elm/random": "1.0.0"
-        }
+        "elm-explorations/test": "2.2.1 <= v < 3.0.0"
     }
 }

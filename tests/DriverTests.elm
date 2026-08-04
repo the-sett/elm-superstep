@@ -1,40 +1,40 @@
 module DriverTests exposing (suite)
 
-{-| Unit tests for `Graph.Driver`'s pure dispatch planning: backoff delays
+{-| Unit tests for `Superstep.Driver`'s pure dispatch planning: backoff delays
 are computed from the owning node's declared `Backoff` policy and the
 effect's attempt number. (The `Cmd` shell — sleeping and performing tasks —
 is the only untested sliver; it is exercised by the browser e2e test.)
 -}
 
 import Expect
-import Graph exposing (CompiledGraph)
-import Graph.Channel as Channel
-import Graph.Driver as Driver
-import Graph.Id as Id exposing (EffectId(..), GraphVersion(..))
-import Graph.Node as Node
-import Graph.Runtime exposing (ScheduledEffect)
-import Graph.Task as Task
+import Superstep exposing (CompiledGraph)
+import Superstep.Channel as Channel
+import Superstep.Driver as Driver
+import Superstep.Id as Id exposing (EffectId(..), GraphVersion(..))
+import Superstep.Node as Node
+import Superstep.Runtime exposing (ScheduledEffect)
+import Superstep.Task as Task
 import Test exposing (Test, describe, test)
 
 
 {-| A minimal graph with one node per backoff flavour.
 -}
-testGraph : Result (List (Graph.ValidationFinding String)) (CompiledGraph String Int Int () ())
+testGraph : Result (List (Superstep.ValidationFinding String)) (CompiledGraph String Int Int () ())
 testGraph =
-    Graph.empty (GraphVersion 1)
-        |> Graph.withChannels
+    Superstep.empty (GraphVersion 1)
+        |> Superstep.withChannels
             (Channel.custom
                 { channelOf = \_ -> "c"
                 , combine = \_ head _ -> Ok head
                 , apply = \_ state -> Ok state
                 }
             )
-        |> Graph.addNode "immediate" (plain "immediate")
-        |> Graph.addNode "fixed"
+        |> Superstep.addNode "immediate" (plain "immediate")
+        |> Superstep.addNode "fixed"
             (plainWithRetry "fixed"
                 { maxAttempts = 5, backoff = Node.Fixed 250, retryWhen = always True }
             )
-        |> Graph.addNode "expo"
+        |> Superstep.addNode "expo"
             (plainWithRetry "expo"
                 { maxAttempts = 8
                 , backoff =
@@ -43,7 +43,7 @@ testGraph =
                 , retryWhen = always True
                 }
             )
-        |> Graph.addNode "jittered"
+        |> Superstep.addNode "jittered"
             (plainWithRetry "jittered"
                 { maxAttempts = 8
                 , backoff =
@@ -52,12 +52,12 @@ testGraph =
                 , retryWhen = always True
                 }
             )
-        |> Graph.startAt "immediate"
-        |> Graph.connect "immediate" "fixed"
-        |> Graph.connect "fixed" "expo"
-        |> Graph.connect "expo" "jittered"
-        |> Graph.endAt "jittered"
-        |> Graph.compileOrError identity
+        |> Superstep.startAt "immediate"
+        |> Superstep.connect "immediate" "fixed"
+        |> Superstep.connect "fixed" "expo"
+        |> Superstep.connect "expo" "jittered"
+        |> Superstep.endAt "jittered"
+        |> Superstep.compileOrError identity
 
 
 plain : String -> Node.Node String Int Int () ()

@@ -1,6 +1,6 @@
 module LlmProtocolTests exposing (suite)
 
-{-| Pins the `Graph.Llm.Mock` wire format against `mock-llm-server.py`'s
+{-| Pins the `Superstep.Llm.Mock` wire format against `mock-llm-server.py`'s
 `/v1/chat` endpoint: full request specs via `Mock.requestSpec`, responses via
 `Mock.responseDecoder`. The response samples are verbatim captures from the
 mock server, so a drift on either side fails here rather than at runtime.
@@ -9,8 +9,8 @@ mock server, so a drift on either side fails here rather than at runtime.
 import Expect
 import Json.Decode as D
 import Json.Encode as E
-import Graph.Llm.Mock as Mock
-import Graph.Llm.Types as Types
+import Superstep.Llm.Mock as Mock
+import Superstep.Llm.Types as Types
 import Test exposing (Test, describe, test)
 
 

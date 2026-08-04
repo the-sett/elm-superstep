@@ -10,7 +10,7 @@ per-family emulation endpoints (which answer in each provider's real
 schemas), so drift on either side fails here rather than in the browser.
 
 Review checklist rule (see the plan): no code branches on `identity` outside
-`Graph.Llm.Registry` — and this suite, which is allowed to, because the
+`Superstep.Llm.Registry` — and this suite, which is allowed to, because the
 sealed type gives tests no other way to ask what they hold.
 
 -}
@@ -18,16 +18,16 @@ sealed type gives tests no other way to ask what they hold.
 import Expect
 import Json.Decode as D
 import Json.Encode as E
-import Graph.Llm.Anthropic as Anthropic
-import Graph.Llm.Api as Api exposing (ChatModel)
-import Graph.Llm.BedrockConverse as Converse
-import Graph.Llm.Cohere as Cohere
-import Graph.Llm.Gemini as Gemini
-import Graph.Llm.Mock as Mock
-import Graph.Llm.OpenAiCompat as Compat
-import Graph.Llm.Providers as Providers
-import Graph.Llm.Types as Types
-import Graph.Llm.Watsonx as Watsonx
+import Superstep.Llm.Anthropic as Anthropic
+import Superstep.Llm.Api as Api exposing (ChatModel)
+import Superstep.Llm.BedrockConverse as Converse
+import Superstep.Llm.Cohere as Cohere
+import Superstep.Llm.Gemini as Gemini
+import Superstep.Llm.Mock as Mock
+import Superstep.Llm.OpenAiCompat as Compat
+import Superstep.Llm.Providers as Providers
+import Superstep.Llm.Types as Types
+import Superstep.Llm.Watsonx as Watsonx
 import Test exposing (Test, describe, test)
 
 

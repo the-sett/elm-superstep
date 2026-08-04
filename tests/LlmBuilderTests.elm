@@ -1,18 +1,18 @@
 module LlmBuilderTests exposing (suite)
 
-{-| Proves the architectural claim of `Graph.Llm`: the LLM node builders
+{-| Proves the architectural claim of `Superstep.Llm`: the LLM node builders
 compile down to **ordinary graph nodes emitting the injected effect** — the
 engine runs them without knowing a model call exists.
 -}
 
 import Expect
-import Graph exposing (CompiledGraph)
-import Graph.Channel as Channel
-import Graph.Id exposing (ExecutionId(..), GraphVersion(..))
-import Graph.Llm
-import Graph.Llm.Types as Types
-import Graph.Node as Node
-import Graph.Runtime as Runtime exposing (ExecutionStatus(..), RuntimeInput(..))
+import Superstep exposing (CompiledGraph)
+import Superstep.Channel as Channel
+import Superstep.Id exposing (ExecutionId(..), GraphVersion(..))
+import Superstep.Llm
+import Superstep.Llm.Types as Types
+import Superstep.Node as Node
+import Superstep.Runtime as Runtime exposing (ExecutionStatus(..), RuntimeInput(..))
 import Json.Decode as D
 import Test exposing (Test, describe, test)
 
@@ -81,10 +81,10 @@ response content =
 
 chatGraph : Result String (CompiledGraph String BState BUpdate BEvent BEffect)
 chatGraph =
-    Graph.empty (GraphVersion 1)
-        |> Graph.withChannels channels
-        |> Graph.addNode "ask"
-            (Graph.Llm.chatNode
+    Superstep.empty (GraphVersion 1)
+        |> Superstep.withChannels channels
+        |> Superstep.addNode "ask"
+            (Superstep.Llm.chatNode
                 { id = "ask"
                 , request = \_ -> baseRequest
                 , toEffect = LlmCall
@@ -107,15 +107,15 @@ chatGraph =
                 , onResponse = \r _ -> Node.complete [ SetAnswer r.content ]
                 }
             )
-        |> Graph.startAt "ask"
-        |> Graph.endAt "ask"
-        |> Graph.compileOrError identity
+        |> Superstep.startAt "ask"
+        |> Superstep.endAt "ask"
+        |> Superstep.compileOrError identity
         |> Result.mapError (\fs -> String.join "; " (List.map .message fs))
 
 
 suite : Test
 suite =
-    describe "Graph.Llm node builders"
+    describe "Superstep.Llm node builders"
         [ test "chatNode is an ordinary node: it emits the injected effect and completes on the response" <|
             \_ ->
                 chatGraph
@@ -176,10 +176,10 @@ suite =
             \_ ->
                 let
                     graphFor =
-                        Graph.empty (GraphVersion 1)
-                            |> Graph.withChannels channels
-                            |> Graph.addNode "extract"
-                                (Graph.Llm.structuredOutputNode
+                        Superstep.empty (GraphVersion 1)
+                            |> Superstep.withChannels channels
+                            |> Superstep.addNode "extract"
+                                (Superstep.Llm.structuredOutputNode
                                     { id = "extract"
                                     , request = \_ -> baseRequest
                                     , toEffect = LlmCall
@@ -196,9 +196,9 @@ suite =
                                     , onSuccess = \score _ -> Node.complete [ SetScore score ]
                                     }
                                 )
-                            |> Graph.startAt "extract"
-                            |> Graph.endAt "extract"
-                            |> Graph.compileOrError identity
+                            |> Superstep.startAt "extract"
+                            |> Superstep.endAt "extract"
+                            |> Superstep.compileOrError identity
                             |> Result.mapError (\fs -> String.join "; " (List.map .message fs))
 
                     runWith content =

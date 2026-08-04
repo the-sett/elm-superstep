@@ -7,7 +7,7 @@ the system prompt; first draft reviews at 55 -> revision loop, second at
 wire-format family, each speaking that family's *real* request, response and
 error schemas:
 
-  POST /v1/chat                                     LangGraph.Llm.Mock (neutral)
+  POST /v1/chat                                     Superstep.Llm.Mock (neutral)
   POST /openai/v1/chat/completions                  OpenAI Chat Completions (Family A)
   POST /anthropic/v1/messages                       Anthropic Messages (Family B)
   POST /gemini/v1beta/models/{m}:generateContent    Gemini generateContent (Family C)
