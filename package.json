@@ -1,0 +1,20 @@
+{
+  "name": "langgraph-elm",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "elm": "^0.19.1-6",
+    "elm-test": "^0.19.1-revision12"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^24.43.1",
+    "xhr2": "^0.2.1"
+  }
+}
