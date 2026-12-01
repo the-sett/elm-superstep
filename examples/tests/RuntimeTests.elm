@@ -1,5 +1,36 @@
 module RuntimeTests exposing (suite)
 
+{-| Tests that `Example.Research` runs from start to finish on the engine,
+through its join and its approval interrupt, and that inputs which reach no
+node leave its state alone.
+
+The research workflow plans, runs two searches in parallel, joins them into
+one step, drafts, reviews, and asks a person to approve a draft whose review
+score is middling. A _join_ schedules a node once all of its sources have
+completed. An _interrupt_ suspends a node until a value is fed in to resume it.
+The run is driven with no host: `Example.Research.stubInterpret` answers each
+effect with a fixed success, and its review score of 70 always sends the draft
+to approval.
+
+The tests establish six things. `Example.Research.demo`, which also grants the
+approval, ends `Completed` with the phase `Done`, the publication address, a
+review of 70, the approval recorded and one draft. Its findings are exactly the
+two from the web search and the one from the document search. Its trace
+includes a join firing, an interrupt being created, and the execution
+completing. Answering effects alone, without resuming anything, stops the run
+at `Interrupted` with one interrupt and the phase `AwaitingHuman`. A result
+for an effect id the engine never issued is traced as stale and leaves the
+state as it was. An external event, in a graph that declares no routes, is
+traced as dropped and leaves the state as it was.
+
+They do not cover revision, where a review scoring below 60 sends the first
+draft back to `Draft` to be written again, nor a declined approval, a failed
+effect or a retry, or a second result for an effect id the engine did issue.
+The fifth test's description speaks of stale or duplicate results, but only
+the never-issued id is tested.
+
+-}
+
 import Example.Research as R exposing (Effect(..), NodeId(..), Phase(..))
 import Expect
 import Superstep exposing (CompiledGraph)
@@ -8,9 +39,9 @@ import Superstep.Runtime as Runtime exposing (ExecutionStatus(..), RuntimeInput(
 import Test exposing (Test, describe, test)
 
 
-{-| End-to-end execution of the research workflow on the general engine,
-plus the semantics that distinguish a Pregel-style engine from an FSM:
-parallel branch merge via a join, a human interrupt, and clean termination.
+{-| The research workflow's runtime tests: the finished demo run, its findings
+and trace, the pause at the approval interrupt, a result for an unknown effect,
+and an unrouted event.
 -}
 suite : Test
 suite =
@@ -70,7 +101,6 @@ suite =
                                 Expect.fail (Runtime.runtimeErrorToString err)
 
                             Ok reduction ->
-                                -- Drive only up to (not through) the interrupt.
                                 case driveUntilInterrupt graph reduction.execution 200 of
                                     Err err ->
                                         Expect.fail (Runtime.runtimeErrorToString err)
@@ -94,7 +124,7 @@ suite =
                                 Expect.fail (Runtime.runtimeErrorToString err)
 
                             Ok reduction ->
-                                -- Feed a result for an effect id that isn't pending.
+                                -- "nope" is an id the engine never issued.
                                 case Runtime.reduce graph (ExternalResult { effectId = EffectId "nope", event = R.PlanReturned "x" }) reduction.execution of
                                     Err err ->
                                         Expect.fail (Runtime.runtimeErrorToString err)
@@ -131,6 +161,16 @@ suite =
         ]
 
 
+{-| Runs `exec` forward by answering its effects, and returns the execution it
+stops at.
+
+While the execution waits for effects, it is fed
+`Example.Research.stubInterpret`'s result for one pending effect. It stops at
+any other status, including `Interrupted`, since it never resumes an
+interrupt, and when `fuel` inputs have been fed. It returns the first error the
+engine reports.
+
+-}
 driveUntilInterrupt :
     CompiledGraph NodeId R.State R.Update R.Event Effect
     -> Runtime.Execution NodeId R.State R.Event Effect
@@ -157,6 +197,8 @@ driveUntilInterrupt graph exec fuel =
                 Ok exec
 
 
+{-| Tells whether a trace event records a join firing.
+-}
 isJoinSatisfied : TraceEvent NodeId -> Bool
 isJoinSatisfied event =
     case event of
@@ -167,6 +209,8 @@ isJoinSatisfied event =
             False
 
 
+{-| Tells whether a trace event records an interrupt being created.
+-}
 isInterruptCreated : TraceEvent NodeId -> Bool
 isInterruptCreated event =
     case event of
@@ -177,6 +221,8 @@ isInterruptCreated event =
             False
 
 
+{-| Tells whether a trace event records the execution completing.
+-}
 isCompleted : TraceEvent NodeId -> Bool
 isCompleted event =
     case event of
@@ -187,6 +233,9 @@ isCompleted event =
             False
 
 
+{-| Tells whether a trace event records an effect result being ignored as
+stale.
+-}
 isStale : TraceEvent NodeId -> Bool
 isStale event =
     case event of

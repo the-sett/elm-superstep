@@ -1,9 +1,34 @@
 module Superstep.Visualise exposing (mermaid, dot)
 
-{-| Render a compiled graph's topology, exploiting the fact that routing is
-explicit, inspectable data rather than logic hidden inside node functions
-(design §2.3, §24). Predicates are functions and cannot be shown, so
-conditional edges are drawn dashed and labelled generically.
+{-| A compiled graph's declared structure is data: its start rules, control
+edges, joins and routes are values the graph holds. That is what lets this
+module draw a graph without running it. It renders the declared structure as
+diagram text, in Mermaid with `mermaid` and in Graphviz DOT with `dot`.
+
+Only what is declared can be drawn. Each node appears once, labelled with its
+node key, the string the graph's node-key function gives for its id, in the
+order the nodes were added. `START` and `END` nodes stand for where the
+execution begins and where a branch ends. Successors a handler asks for with
+`Activate` or `Spawn` are chosen when the handler runs, so they are not drawn.
+
+Predicates are functions and cannot be shown either. Every conditional start
+rule and control edge is therefore drawn dashed, with a label naming its kind
+instead of its condition:
+`when` for a conditional start rule or a conditional fan-out, `otherwise` for
+the fallback start rule, `branch` for an arm of a select group, `end` for a
+terminal edge, and `branch end` for a select arm that ends the branch.
+Unconditional edges are drawn solid and unlabelled.
+
+A join is drawn as one edge from each of its sources to its destination,
+labelled `join all`, `join any` or `join ≥n` after its join policy. Its failure
+policy, remaining-branch policy and region are not drawn, so a region join looks
+like an ordinary join over the same sources.
+
+The two renderings draw the same things except routes: `mermaid` draws them and
+`dot` does not. Neither escapes node keys, so a key containing a double quote
+produces text that will not parse, and `mermaid` does not escape route labels
+either. In `dot`, a node whose key is `START` or `END` merges with the built-in
+node of that name.
 
 @docs mermaid, dot
 
@@ -19,7 +44,18 @@ import Superstep.Edge as Edge
 import Superstep exposing (CompiledGraph, StartRule(..))
 
 
-{-| A Mermaid `flowchart TD` describing nodes, edges, branches and joins.
+{-| Returns a Mermaid `flowchart TD` (top-down) diagram of `graph`: its nodes,
+start rules, control edges, joins and routes.
+
+Joins are drawn as thick arrows. Each route is a dashed arrow from a single
+`EVENTS` node to the route's target, labelled with the route's own label.
+
+Mermaid restricts what an identifier may contain, so each node is identified by
+`n_` followed by its node key with every character other than an ASCII letter or
+digit replaced by `_`, and is labelled with the key itself. Two keys that differ
+only in such characters, such as `a-b` and `a_b`, get the same identifier and
+are drawn as one node.
+
 -}
 mermaid : CompiledGraph nodeId state update event effect -> String
 mermaid graph =
@@ -68,6 +104,9 @@ mermaid graph =
         )
 
 
+{-| Returns the Mermaid lines for one control edge: one line for most edges,
+and one per arm for a select group.
+-}
 mermaidEdge : (nodeId -> String) -> EdgeDefinition nodeId state -> List String
 mermaidEdge nodeKey edge =
     case edge of
@@ -93,6 +132,9 @@ mermaidEdge nodeKey edge =
                 arms
 
 
+{-| Returns the Mermaid lines for one join, a thick labelled arrow from each
+source to the destination.
+-}
 mermaidJoin : (nodeId -> String) -> JoinDefinition nodeId -> List String
 mermaidJoin nodeKey join =
     let
@@ -106,7 +148,12 @@ mermaidJoin nodeKey join =
         |> List.map (\src -> "    " ++ ident (nodeKey src) ++ " ==>|" ++ label ++ "| " ++ dest)
 
 
-{-| A Graphviz DOT digraph of the same topology.
+{-| Returns a Graphviz DOT digraph of `graph`: its nodes, start rules, control
+edges and joins. Routes are not drawn.
+
+Nodes are boxes identified by their quoted node keys, `START` is a circle and
+`END` a double circle. Join edges are blue.
+
 -}
 dot : CompiledGraph nodeId state update event effect -> String
 dot graph =
@@ -153,6 +200,9 @@ dot graph =
         )
 
 
+{-| Returns the DOT lines for one control edge: one line for most edges, and one
+per arm for a select group.
+-}
 dotEdge : (nodeId -> String) -> EdgeDefinition nodeId state -> List String
 dotEdge nodeKey edge =
     case edge of
@@ -178,6 +228,9 @@ dotEdge nodeKey edge =
                 arms
 
 
+{-| Returns the DOT lines for one join, a blue labelled edge from each source to
+the destination.
+-}
 dotJoin : (nodeId -> String) -> JoinDefinition nodeId -> List String
 dotJoin nodeKey join =
     let
@@ -192,6 +245,9 @@ dotJoin nodeKey join =
             (\src -> "  " ++ quote (nodeKey src) ++ " -> " ++ dest ++ " [color=blue,label=\"" ++ label ++ "\"];")
 
 
+{-| Returns the short name of a join policy used in join labels: `all`, `any`,
+or `≥` followed by the count.
+-}
 policyLabel : JoinPolicy -> String
 policyLabel policy =
     case policy of
@@ -205,7 +261,10 @@ policyLabel policy =
             "≥" ++ String.fromInt n
 
 
-{-| Sanitise a node key into a valid Mermaid identifier.
+{-| Returns the Mermaid identifier for the node whose key is `key`: `n_`
+followed by `key` with every character other than an ASCII letter or digit
+replaced by `_`. The prefix keeps a node from clashing with `START`, `END` and
+`EVENTS`. Distinct keys can give the same identifier.
 -}
 ident : String -> String
 ident key =
@@ -222,6 +281,9 @@ ident key =
         |> (\s -> "n_" ++ s)
 
 
+{-| Returns `s` in double quotes, as a DOT identifier. Quotes and backslashes
+inside `s` are not escaped.
+-}
 quote : String -> String
 quote s =
     "\"" ++ s ++ "\""

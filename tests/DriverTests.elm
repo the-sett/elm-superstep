@@ -1,9 +1,35 @@
 module DriverTests exposing (suite)
 
-{-| Unit tests for `Superstep.Driver`'s pure dispatch planning: backoff delays
-are computed from the owning node's declared `Backoff` policy and the
-effect's attempt number. (The `Cmd` shell — sleeping and performing tasks —
-is the only untested sliver; it is exercised by the browser e2e test.)
+{-| The engine retries a failed node at once, so any wait before a retry is
+left to `Superstep.Driver`: it delays the dispatch of every effect whose
+attempt number is 2 or more by the backoff its owning node's retry policy
+declares. That delay is decided by the pure functions `Driver.delayFor` and
+`Driver.plan`, and these tests pin their arithmetic.
+
+The fixture graph has one node for each kind of backoff: `"immediate"` with
+the default policy, whose backoff is `Immediate`; `"fixed"` with `Fixed 250`;
+`"expo"` with `Exponential` from 100 up to 1500 milliseconds without jitter;
+and `"jittered"` with the same numbers and `FullJitter`. The graph is only
+looked up, never run, and the effects are built by hand.
+
+The tests establish the following.
+
+  - An effect at attempt 1 gets no delay, whatever its node's backoff.
+  - `Immediate` gives no delay at attempt 3.
+  - `Fixed 250` gives 250 at attempts 2 and 4.
+  - `Exponential` gives 100, 200 and 400 at attempts 2, 3 and 4, and at
+    attempt 6 gives the maximum of 1500 where doubling would give 1600.
+  - `FullJitter` marks the delay as jittered, with 100 as its upper bound at
+    attempt 2.
+  - An effect whose owning node is not in the graph gets no delay.
+  - `plan` keeps the order of the effects it is given and pairs each with its
+    delay.
+
+They do not show that the engine emits effects at attempt 2 or more after a
+retry, and they do not cover the wait itself. The commands that sleep, choose
+the jittered wait from the clock and run the interpreter are beyond what
+elm-test can inspect, and nothing here tests them.
+
 -}
 
 import Expect
@@ -17,7 +43,12 @@ import Superstep.Task as Task
 import Test exposing (Test, describe, test)
 
 
-{-| A minimal graph with one node per backoff flavour.
+{-| The fixture graph, with one node for each kind of backoff.
+
+The control edges only chain the nodes together. No test runs the graph, and
+`delayFor` reads nothing from a node but its backoff, so the retry policies'
+`maxAttempts` and `retryWhen` play no part.
+
 -}
 testGraph : Result (List (Superstep.ValidationFinding String)) (CompiledGraph String Int Int () ())
 testGraph =
@@ -60,16 +91,29 @@ testGraph =
         |> Superstep.compileOrError identity
 
 
+{-| Builds a node that completes as soon as it is activated, with the default
+retry policy, which never retries and whose backoff is `Immediate`.
+-}
 plain : String -> Node.Node String Int Int () ()
 plain id =
     Task.node id (\_ -> Node.complete []) |> Task.build
 
 
+{-| Builds the same node as `plain`, with the retry policy `policy`.
+-}
 plainWithRetry : String -> Node.RetryPolicy -> Node.Node String Int Int () ()
 plainWithRetry id policy =
     Task.node id (\_ -> Node.complete []) |> Task.withRetry policy |> Task.build
 
 
+{-| Builds a scheduled effect at attempt `attempt`, owned by the root instance
+of the node whose key is `nodeKey`.
+
+The fixture's node keys are its node ids, so `nodeKey` serves as both. The
+effect id and idempotency key are placeholders, because `delayFor` reads only
+the owner and the attempt.
+
+-}
 effectFor : String -> Int -> ScheduledEffect String ()
 effectFor nodeKey attempt =
     { effectId = EffectId "e"
@@ -80,6 +124,9 @@ effectFor nodeKey attempt =
     }
 
 
+{-| The dispatch-planning tests, or one failing test naming the findings if the
+fixture graph does not compile.
+-}
 suite : Test
 suite =
     case testGraph of

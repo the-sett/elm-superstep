@@ -5,31 +5,65 @@ module Superstep.Persistence exposing
     , PersistenceCommand(..), PersistedEffectRequest, CommitError(..)
     )
 
-{-| Durable execution: serialise an `Execution` independently of the graph's
-Elm functions. The compiled graph holds all the functions (reducers,
-predicates, channel combiners); an `Execution` is pure data — application
-state *and* the full scheduler (active instances, event queue, pending
-effects and timers, barriers, interrupts) — and can be fully round-tripped
-given application codecs for `nodeId`, `state`, `event` and `effect`.
+{-| A run of a graph can be stopped, written to storage and picked up again
+later, and this module is the JSON form a run is written in.
 
-Persistence here means storing **the complete operational state of an
-explicit event-driven program** (design `graph-general.md` §12), which
-enables several replay meanings:
+The engine keeps a run's functions apart from its data. A compiled graph holds
+every function: the node handlers, edge predicates, channel combiners and the
+node-key function. An `Execution` holds all of a run's data that changes. The
+engine puts no functions in it, so it can be written down in full as long as
+the application's own types can. Given a codec for each of the application's
+own types, `encodeExecution` and `executionDecoder` turn an execution into JSON
+and back without losing anything.
 
-  - **state restoration** — decode a checkpoint and continue (`executionDecoder`
-    then `Superstep.Runtime.resume`);
-  - **forking** — `Superstep.Runtime.fork` from a restored execution;
-  - **event replay** — reapply a recorded input log from the start:
-    `replay`, with `encodeInput`/`inputDecoder` persisting the log. Because
-    the engine is deterministic, the same ordered inputs reconstruct the
-    same execution.
+A run advances in _supersteps_. A superstep is one batch of node reactions
+committed together, and each one moves the run's superstep counter on by one,
+from zero before the first. At the end of each superstep the run reaches a
+_checkpoint_: a point from which it can be stored and resumed. The execution
+keeps a history of these, adding one checkpoint id, `<execution id>:cp<n>` for
+superstep `n`, each time a superstep completes.
 
-Exact replay (reusing recorded effect results without re-performing I/O) and
-re-execution branching are recorded follow-ups, not implemented here.
+The graph itself is never stored. A decoded execution is only meaningful
+together with the compiled graph that produced it, and nothing in this module
+checks that the two match. `Superstep.Runtime.resume` compares their graph
+version numbers, and that is the only check made up front. An instance or
+activation of a node that the graph does not contain is caught only when
+`Superstep.Runtime.reduce` reaches it, as `UnknownNode`.
+
+The engine is also deterministic. It reads no clock, uses no randomness and
+performs no I/O, so the same compiled graph, execution id and initial state, fed
+the same inputs in the same order, always produce the same execution. That
+gives a second way to keep a run. An _input log_ is the list of runtime inputs a
+run was fed, in order: external events, effect results, timer firings,
+resumptions, retry requests and cancellation. `encodeInput` and `inputDecoder`
+write and read one entry of a log, and `replay` rebuilds the execution from the
+whole of one. A node handler usually writes an effect's result into the
+application state, but the execution does not keep the result itself once it
+has been delivered, so only the input log holds the results in a form that
+`replay` can feed back in. Nothing in this package records an input log; an
+application that wants one keeps it itself.
+
+
+# Codecs
 
 @docs Codec, Codecs
+
+
+# Executions
+
 @docs encodeExecution, executionDecoder
+
+
+# Input logs
+
 @docs encodeInput, inputDecoder, replay
+
+
+# Storage protocol
+
+These types describe requests to a storage layer and the ways a commit can
+fail. Nothing in this package constructs or interprets them.
+
 @docs PersistenceCommand, PersistedEffectRequest, CommitError
 
 -}
@@ -69,7 +103,12 @@ import Json.Encode as E exposing (Value)
 import Set
 
 
-{-| A minimal value codec for one application type.
+{-| A way to write values of one application type as JSON and read them back.
+
+`decode` must accept whatever `encode` produces and return an equal value. The
+types cannot say so, and a codec that breaks this rule makes any execution or
+input log holding a value it mishandles fail to round-trip.
+
 -}
 type alias Codec a =
     { encode : a -> Value
@@ -77,9 +116,13 @@ type alias Codec a =
     }
 
 
-{-| The application codecs needed to persist an execution: `event` appears in
-the queue (and in the input log), so it needs a codec too; `update` never
-appears in an `Execution`, so none is required for it.
+{-| The codecs for every application type that can appear in an execution or an
+input log.
+
+`event` is needed because events sit in the event queue and in the input log.
+There is no codec for the graph's `update` type, because updates are applied to
+state as soon as they are committed and never appear in an execution.
+
 -}
 type alias Codecs nodeId state event effect =
     { nodeId : Codec nodeId
@@ -90,11 +133,18 @@ type alias Codecs nodeId state event effect =
 
 
 
--- COMMANDS (externally interpreted storage protocol) --------------------------
+-- STORAGE PROTOCOL ------------------------------------------------------------
 
 
-{-| An effect to be written to the durable outbox alongside a checkpoint, so
-it can be dispatched exactly once (its `idempotencyKey` guarding redelivery).
+{-| One effect, in the form a storage layer would keep it in an _outbox_: a
+store of effects written together with a checkpoint, so that the record of an
+effect and the checkpoint that requested it are saved or lost together.
+
+`payload` is the effect already encoded as JSON. `idempotencyKey` is the key a
+dispatcher would use to recognise a second delivery of the same effect. The
+engine gives every pending effect an idempotency key equal to its effect id.
+Nothing in this package builds one of these or writes an outbox.
+
 -}
 type alias PersistedEffectRequest =
     { effectId : String
@@ -103,9 +153,23 @@ type alias PersistedEffectRequest =
     }
 
 
-{-| A storage command for an external interpreter to execute: atomically
-commit a checkpoint (with its trace and outbox), or load an execution, a
-checkpoint, or an execution's history.
+{-| A request to a storage layer: write one checkpoint, or read something back.
+
+`Commit` asks for a checkpoint to be written, together with the effects in
+`outbox`. Nothing in the package produces the `checkpoint` value, so the package
+does not fix what goes there. It gives `events` no meaning either: nothing
+builds or reads a `Commit`, so what that list holds is up to whoever writes and
+stores commits. `expectedParent` is the checkpoint the writer believes is the
+latest one stored, or `Nothing` if it believes none is, which is what lets a
+store refuse a write made on top of a stale read.
+
+`LoadExecution` asks for an execution's latest state, `LoadCheckpoint` for one
+particular checkpoint, and `ListHistory` for the checkpoint ids an execution
+has.
+
+Nothing in this package constructs a `PersistenceCommand` or carries one out.
+What a store does with each request is up to whoever implements it.
+
 -}
 type PersistenceCommand
     = Commit
@@ -119,8 +183,15 @@ type PersistenceCommand
     | ListHistory ExecutionId
 
 
-{-| Why a `Commit` failed: the expected parent checkpoint did not match (a
-concurrent write), serialization failed, or storage was unavailable.
+{-| The reason a `Commit` request failed.
+
+`ParentMismatch` means the latest stored checkpoint, `actual`, was not the one
+the writer named as `expected`, which is what happens when something else wrote
+in between. `SerializationFailed` carries a description of what could not be
+written. `StorageUnavailable` means the store could not be reached.
+
+Nothing in this package produces a `CommitError`.
+
 -}
 type CommitError
     = ParentMismatch { expected : Maybe CheckpointId, actual : Maybe CheckpointId }
@@ -132,9 +203,19 @@ type CommitError
 -- EVENT REPLAY ----------------------------------------------------------------
 
 
-{-| Reapply an ordered input log from a fresh start. The engine is
-deterministic, so a persisted log reconstructs the exact execution (state,
-scheduler position, ids and all).
+{-| Returns the execution reached by starting a fresh run of `graph` with the
+given execution id and initial state, and then reducing each of `inputs` in
+order.
+
+Given the same graph, execution id and initial state as the original run, and
+that run's complete input log, the result is equal to the execution the original
+run reached, down to its ids and scheduler state. This holds only for a log of
+inputs that `Superstep.Runtime.reduce` accepted. An input it rejected with a
+`RuntimeError` left the original run where it was, but makes `replay` return
+`Err`. Nothing is performed along the way: the effects and timers each step asks
+for are discarded, and effect results come from the `ExternalResult` entries in
+the log. The first step that fails stops the replay and its error is returned.
+
 -}
 replay :
     Superstep.CompiledGraph nodeId state update event effect
@@ -160,7 +241,8 @@ replay graph execId initial inputs =
             )
 
 
-{-| Encode one runtime input for the event log.
+{-| Encodes one runtime input as an entry of an input log. `inputDecoder` reads
+it back.
 -}
 encodeInput : Codecs nodeId state event effect -> RuntimeInput event -> Value
 encodeInput codecs input =
@@ -198,7 +280,8 @@ encodeInput codecs input =
             E.object [ ( "tag", E.string "cancel" ) ]
 
 
-{-| Decode one runtime input from the event log.
+{-| Produces a decoder for one entry of an input log, as `encodeInput` writes it.
+An entry of a kind it does not recognise fails to decode.
 -}
 inputDecoder : Codecs nodeId state event effect -> Decoder (RuntimeInput event)
 inputDecoder codecs =
@@ -237,7 +320,14 @@ inputDecoder codecs =
 -- ENCODE ----------------------------------------------------------------------
 
 
-{-| Encode a full `Execution` — application state and scheduler — to JSON.
+{-| Encodes the whole of an execution, application state and scheduler state, as
+JSON that `executionDecoder` can read back.
+
+Every dictionary and set in the scheduler is written in key order, so the
+encoding depends only on what an execution contains and not on the order it was
+built in. Two executions can therefore be compared by comparing their
+encodings.
+
 -}
 encodeExecution :
     Codecs nodeId state event effect
@@ -272,6 +362,8 @@ encodeExecution codecs exec =
         ]
 
 
+{-| Encodes a node instance as its node id, activation number and branch.
+-}
 encodeInstance : Codecs nodeId state event effect -> Id.NodeInstanceId nodeId -> Value
 encodeInstance codecs inst =
     E.object
@@ -281,6 +373,8 @@ encodeInstance codecs inst =
         ]
 
 
+{-| Encodes a scheduled activation that has not yet run.
+-}
 encodeActivation : Codecs nodeId state event effect -> Activation nodeId -> Value
 encodeActivation codecs act =
     E.object
@@ -291,6 +385,9 @@ encodeActivation codecs act =
         ]
 
 
+{-| Encodes one entry of the active set: a live instance and the effect ids it
+is awaiting.
+-}
 encodeNodeRuntime : Codecs nodeId state event effect -> NodeRuntime nodeId -> Value
 encodeNodeRuntime codecs nr =
     E.object
@@ -302,6 +399,8 @@ encodeNodeRuntime codecs nr =
         ]
 
 
+{-| Encodes a pending effect, including its payload and dispatch status.
+-}
 encodePending : Codecs nodeId state event effect -> PendingEffect nodeId effect -> Value
 encodePending codecs p =
     E.object
@@ -315,6 +414,8 @@ encodePending codecs p =
         ]
 
 
+{-| Encodes a pending timer, including the token that will identify its firing.
+-}
 encodeTimer : Codecs nodeId state event effect -> PendingTimer nodeId -> Value
 encodeTimer codecs t =
     E.object
@@ -326,6 +427,9 @@ encodeTimer codecs t =
         ]
 
 
+{-| Encodes a join barrier with its slots and the instances credited as completed
+or failed.
+-}
 encodeBarrier : Codecs nodeId state event effect -> Barrier nodeId -> Value
 encodeBarrier codecs b =
     E.object
@@ -333,6 +437,7 @@ encodeBarrier codecs b =
         , ( "destination", codecs.nodeId.encode b.destination )
         , ( "group", E.string b.group )
         , ( "mode", encodeBarrierMode b.mode )
+        , ( "region", E.list E.string (Set.toList b.region) )
         , ( "slots", E.dict identity (\insts -> E.list E.string (Set.toList insts)) b.slots )
         , ( "completed", E.list E.string (Set.toList b.completed) )
         , ( "failed", E.list E.string (Set.toList b.failed) )
@@ -341,6 +446,9 @@ encodeBarrier codecs b =
         ]
 
 
+{-| Encodes an interrupt that is waiting to be resumed, together with the
+suspended instance it belongs to.
+-}
 encodeInterruptState : Codecs nodeId state event effect -> InterruptState nodeId -> Value
 encodeInterruptState codecs istate =
     E.object
@@ -354,6 +462,8 @@ encodeInterruptState codecs istate =
         ]
 
 
+{-| Encodes what a suspended instance reported when it asked to be interrupted.
+-}
 encodeInterrupt : Interrupt -> Value
 encodeInterrupt interrupt =
     E.object
@@ -363,6 +473,8 @@ encodeInterrupt interrupt =
         ]
 
 
+{-| Encodes who an interrupt says may resume it.
+-}
 encodeResumePolicy : ResumePolicy -> Value
 encodeResumePolicy policy =
     case policy of
@@ -376,6 +488,8 @@ encodeResumePolicy policy =
             E.object [ ( "tag", E.string "role" ), ( "role", E.string role ) ]
 
 
+{-| Encodes an execution status as an object whose `tag` names the status.
+-}
 encodeStatus : ExecutionStatus -> Value
 encodeStatus s =
     case s of
@@ -404,6 +518,8 @@ encodeStatus s =
             tagOnly "cancelled"
 
 
+{-| Encodes a pending effect's dispatch status as a bare string.
+-}
 encodePendingStatus : PendingEffectStatus -> Value
 encodePendingStatus s =
     E.string
@@ -422,6 +538,8 @@ encodePendingStatus s =
         )
 
 
+{-| Encodes a barrier mode as a bare string.
+-}
 encodeBarrierMode : BarrierMode -> Value
 encodeBarrierMode mode =
     E.string
@@ -431,9 +549,14 @@ encodeBarrierMode mode =
 
             ByInstance ->
                 "byInstance"
+
+            ByRegion ->
+                "byRegion"
         )
 
 
+{-| Encodes a join policy as an object whose `tag` names the policy.
+-}
 encodeJoinPolicy : JoinPolicy -> Value
 encodeJoinPolicy policy =
     case policy of
@@ -447,6 +570,8 @@ encodeJoinPolicy policy =
             E.object [ ( "tag", E.string "atLeast" ), ( "n", E.int n ) ]
 
 
+{-| Encodes a join failure policy as an object whose `tag` names the policy.
+-}
 encodeFailurePolicy : Codecs nodeId state event effect -> JoinFailurePolicy nodeId -> Value
 encodeFailurePolicy codecs policy =
     case policy of
@@ -463,11 +588,16 @@ encodeFailurePolicy codecs policy =
             E.object [ ( "tag", E.string "routeFailuresTo" ), ( "to", codecs.nodeId.encode nodeId ) ]
 
 
+{-| Returns an object whose only field is `tag`, set to `t`.
+-}
 tagOnly : String -> Value
 tagOnly t =
     E.object [ ( "tag", E.string t ) ]
 
 
+{-| Encodes an optional JSON value as a list of zero or one elements, so that a
+`Just` holding JSON `null` stays distinct from `Nothing`.
+-}
 encodeMaybeValue : Maybe Value -> Value
 encodeMaybeValue m =
     E.list identity (m |> Maybe.map List.singleton |> Maybe.withDefault [])
@@ -477,8 +607,23 @@ encodeMaybeValue m =
 -- DECODE ----------------------------------------------------------------------
 
 
-{-| Decode an execution. `nodeKey` re-derives the internal dictionary keys
-from the persisted node instances.
+{-| Produces a decoder for an execution as `encodeExecution` writes it.
+
+`nodeKey` is the node-key function, which turns a node id into a string, the
+node key. The scheduler keys its active set by instance key,
+`<node key>#<activation id>@<branch>`, which begins with the node key. It must
+be the function the graph was compiled with, because the keys stored elsewhere
+in the execution were made by that function and the two must agree. Nothing
+checks this.
+
+The decoder does not check the graph version either. Pass the result to
+`Superstep.Runtime.resume` to have it compared with a compiled graph's.
+
+A barrier with no `region` field decodes with an empty region. Only a barrier
+over a region join reads its region, so this is harmless for the other kinds.
+A region-join barrier decoded this way does not wait for live or scheduled
+instances in its region, only for the instances registered in it.
+
 -}
 executionDecoder :
     Codecs nodeId state event effect
@@ -499,6 +644,13 @@ executionDecoder codecs nodeKey =
         (D.field "scheduler" (schedulerDecoder codecs nodeKey))
 
 
+{-| Produces a decoder for the scheduler state.
+
+The encoding stores each keyed collection as a list of its records, and this
+rebuilds the keys from the records. The active set is keyed by instance key,
+which needs `nodeKey`; every other key is a string already stored in the record.
+
+-}
 schedulerDecoder :
     Codecs nodeId state event effect
     -> (nodeId -> String)
@@ -551,6 +703,8 @@ schedulerDecoder codecs nodeKey =
         |> andMap (D.field "history" (D.list D.string))
 
 
+{-| Produces a decoder for a node instance, as `encodeInstance` writes it.
+-}
 instanceDecoder : Codecs nodeId state event effect -> Decoder (Id.NodeInstanceId nodeId)
 instanceDecoder codecs =
     D.map3 (\n a b -> { nodeId = n, activation = ActivationId a, branch = BranchId b })
@@ -559,6 +713,8 @@ instanceDecoder codecs =
         (D.field "branch" D.string)
 
 
+{-| Produces a decoder for a scheduled activation, as `encodeActivation` writes it.
+-}
 activationDecoder : Codecs nodeId state event effect -> Decoder (Activation nodeId)
 activationDecoder codecs =
     D.map4 (\i input group attempt -> { instanceId = i, input = input, group = group, attempt = attempt })
@@ -568,6 +724,9 @@ activationDecoder codecs =
         (D.field "attempt" D.int)
 
 
+{-| Produces a decoder for one entry of the active set, as `encodeNodeRuntime`
+writes it.
+-}
 nodeRuntimeDecoder : Codecs nodeId state event effect -> Decoder (NodeRuntime nodeId)
 nodeRuntimeDecoder codecs =
     D.map5 (\i group awaiting attempt input -> { instance = i, group = group, awaiting = awaiting, attempt = attempt, input = input })
@@ -578,6 +737,8 @@ nodeRuntimeDecoder codecs =
         (D.field "input" maybeValueDecoder)
 
 
+{-| Produces a decoder for a pending effect, as `encodePending` writes it.
+-}
 pendingDecoder : Codecs nodeId state event effect -> Decoder (PendingEffect nodeId effect)
 pendingDecoder codecs =
     D.succeed
@@ -600,6 +761,8 @@ pendingDecoder codecs =
         |> andMap (D.field "status" pendingStatusDecoder)
 
 
+{-| Produces a decoder for a pending timer, as `encodeTimer` writes it.
+-}
 timerDecoder : Codecs nodeId state event effect -> Decoder (PendingTimer nodeId)
 timerDecoder codecs =
     D.map5
@@ -618,14 +781,18 @@ timerDecoder codecs =
         (D.field "requestedAt" D.int)
 
 
+{-| Produces a decoder for a join barrier, as `encodeBarrier` writes it. A missing
+`region` field is read as an empty region.
+-}
 barrierDecoder : Codecs nodeId state event effect -> Decoder (Barrier nodeId)
 barrierDecoder codecs =
     D.succeed
-        (\bkey dest group mode slots completed failed policy failurePolicy ->
+        (\bkey dest group mode region slots completed failed policy failurePolicy ->
             { barrierKey = bkey
             , destination = dest
             , group = group
             , mode = mode
+            , region = Set.fromList region
             , slots = slots
             , completed = Set.fromList completed
             , failed = Set.fromList failed
@@ -637,6 +804,8 @@ barrierDecoder codecs =
         |> andMap (D.field "destination" codecs.nodeId.decode)
         |> andMap (D.field "group" D.string)
         |> andMap (D.field "mode" barrierModeDecoder)
+        -- Only ByRegion barriers ever read it.
+        |> andMap (D.oneOf [ D.field "region" (D.list D.string), D.succeed [] ])
         |> andMap (D.field "slots" (D.dict (D.list D.string |> D.map Set.fromList)))
         |> andMap (D.field "completed" (D.list D.string))
         |> andMap (D.field "failed" (D.list D.string))
@@ -644,6 +813,8 @@ barrierDecoder codecs =
         |> andMap (D.field "failurePolicy" (failurePolicyDecoder codecs))
 
 
+{-| Produces a decoder for a waiting interrupt, as `encodeInterruptState` writes it.
+-}
 interruptStateDecoder : Codecs nodeId state event effect -> Decoder (InterruptState nodeId)
 interruptStateDecoder codecs =
     D.succeed
@@ -666,6 +837,8 @@ interruptStateDecoder codecs =
         |> andMap (D.field "input" maybeValueDecoder)
 
 
+{-| A decoder for what a suspended instance reported, as `encodeInterrupt` writes it.
+-}
 interruptDecoder : Decoder Interrupt
 interruptDecoder =
     D.map3 (\kind payload resumableBy -> { kind = kind, payload = payload, resumableBy = resumableBy })
@@ -674,6 +847,8 @@ interruptDecoder =
         (D.field "resumableBy" resumePolicyDecoder)
 
 
+{-| A decoder for who may resume an interrupt, as `encodeResumePolicy` writes it.
+-}
 resumePolicyDecoder : Decoder ResumePolicy
 resumePolicyDecoder =
     D.field "tag" D.string
@@ -694,6 +869,8 @@ resumePolicyDecoder =
             )
 
 
+{-| A decoder for an execution status, as `encodeStatus` writes it.
+-}
 statusDecoder : Decoder ExecutionStatus
 statusDecoder =
     D.field "tag" D.string
@@ -729,6 +906,9 @@ statusDecoder =
             )
 
 
+{-| A decoder for a pending effect's dispatch status, as `encodePendingStatus`
+writes it.
+-}
 pendingStatusDecoder : Decoder PendingEffectStatus
 pendingStatusDecoder =
     D.string
@@ -752,6 +932,8 @@ pendingStatusDecoder =
             )
 
 
+{-| A decoder for a barrier mode, as `encodeBarrierMode` writes it.
+-}
 barrierModeDecoder : Decoder BarrierMode
 barrierModeDecoder =
     D.string
@@ -764,11 +946,16 @@ barrierModeDecoder =
                     "byInstance" ->
                         D.succeed ByInstance
 
+                    "byRegion" ->
+                        D.succeed ByRegion
+
                     other ->
                         D.fail ("unknown barrier mode: " ++ other)
             )
 
 
+{-| A decoder for a join policy, as `encodeJoinPolicy` writes it.
+-}
 joinPolicyDecoder : Decoder JoinPolicy
 joinPolicyDecoder =
     D.field "tag" D.string
@@ -789,6 +976,8 @@ joinPolicyDecoder =
             )
 
 
+{-| Produces a decoder for a join failure policy, as `encodeFailurePolicy` writes it.
+-}
 failurePolicyDecoder : Codecs nodeId state event effect -> Decoder (JoinFailurePolicy nodeId)
 failurePolicyDecoder codecs =
     D.field "tag" D.string
@@ -812,11 +1001,16 @@ failurePolicyDecoder codecs =
             )
 
 
+{-| A decoder for an optional JSON value, as `encodeMaybeValue` writes it.
+-}
 maybeValueDecoder : Decoder (Maybe Value)
 maybeValueDecoder =
     D.list D.value |> D.map List.head
 
 
+{-| Applies the function a decoder produces to the value `a` decodes. Chained
+after `D.succeed f`, it decodes the arguments of `f` one at a time.
+-}
 andMap : Decoder a -> Decoder (a -> b) -> Decoder b
 andMap =
     D.map2 (\a f -> f a)

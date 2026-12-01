@@ -1,9 +1,57 @@
 module EngineLifecycleTests exposing (suite)
 
-{-| The general-model semantics that had no equivalent under the old
-workflow engine: long-lived (`RemainActive`) nodes, `Listening` status, event
-routing, `Publish`, first-class timers, `Deactivate`/`BecomeInactive`, the
-RemainActive-vs-join rule, and FIFO queue determinism.
+{-| These tests pin down how the engine treats an instance that stays alive
+between inputs, which is what a long-running execution is made of.
+
+An instance whose reaction has the `RemainActive` disposition stays in the
+execution's active set after it reacts. Only an instance in the active set can
+receive an event delivered through a route, the result of an effect, or the
+firing of a timer it asked for. A route never creates an instance, so an event
+that no route matches, or whose route targets nothing active, is dropped. An
+execution that still has an active instance, with nothing awaiting an effect
+and nothing interrupted, is `Listening` rather than `Completed`: it is alive
+and waiting for input. Staying active is also not completing: only completion
+credits a join source as a success, and a failure with no retry left is
+credited as a failure.
+
+Every test graph writes to one piece of state, a log of strings, into which the
+test nodes write entries. A test runs an execution, may feed it inputs, and
+checks some of: the resulting status, the log, the trace, the timers handed to
+the host, the timers still pending in the execution (`Runtime.pendingTimers`),
+and the instances still active.
+
+The tests establish that:
+
+  - a start node that remains active leaves the execution `Listening`;
+  - two external events fed in two separate _reductions_, where a reduction is
+    one call to `start` or `reduce`, are both handled, in the order they were
+    fed, and the execution stays `Listening`;
+  - a `BecomeInactive` reaction from the only active instance lets the
+    execution complete;
+  - an event that no route matches is traced as `EventDropped` and leaves the
+    state unchanged;
+  - an event from `Publish` is delivered through routes within the same
+    reduction that published it;
+  - `RequestTimer` hands the host one timer with the requested delay, and
+    firing its _token_, the string that identifies the timer and that the host
+    hands back when it fires, delivers `TimerElapsed` to the instance that
+    asked and leaves no timer pending;
+  - asking again for a timer with the same id leaves one timer pending, and
+    firing the superseded token is traced as stale and delivers nothing;
+  - a token that was never issued is traced as stale;
+  - a join over a listener and a node that completes does not fire while the
+    listener stays active, and once the listener leaves with `BecomeInactive`
+    the execution fails because the join can no longer fire;
+  - `Deactivate` removes the active instance of the node it names.
+
+They do not cover the order in which several events queued within one
+reduction are delivered, since no test publishes more than one event in a
+reduction, though the label of the second test says "FIFO". Nor do they cover
+`Deactivate` against a node with more than one active instance, though its
+label says "all instances", or timers requested alongside a disposition other
+than `RemainActive`. The re-arm test accepts any stale-timer trace, not only
+one naming the superseded token.
+
 -}
 
 import Expect
@@ -16,14 +64,34 @@ import Superstep.Task as Task
 import Test exposing (Test, describe, test)
 
 
+{-| The application state of every test graph: the entries the nodes have
+written, oldest first.
+-}
 type alias LState =
     { log : List String }
 
 
+{-| A write to the log.
+
+`Log` carries one entry, or, once the channel has combined several writes, all
+of their entries joined by commas.
+
+-}
 type LUpdate
     = Log String
 
 
+{-| The events that test graphs route to their nodes.
+
+`Ping` and `Pong` carry a tag. `listener` writes `"ping:"` followed by the tag
+of a `Ping` into the log, and `ponger` writes `"pong:"` followed by the tag of
+a `Pong`. `relay` turns a `Ping` into a `Pong` with the same tag.
+
+`Arm` asks `listener` to request its timer.
+
+`Stop` asks `listener` to leave the active set.
+
+-}
 type LEvent
     = Ping String
     | Pong String
@@ -31,28 +99,47 @@ type LEvent
     | Stop
 
 
+{-| The effect type of the test graphs. No node requests an effect, so its one
+constructor is never used.
+-}
 type LEffect
     = LEffect
 
 
+{-| The channel registry of the test graphs, which puts every write on one
+channel, `"log"`, and appends it to the log.
+
+The writes of one commit are joined with commas in canonical order and split
+again when applied, so each becomes one entry, in that order. An entry that
+itself contains a comma would become several.
+
+-}
 channels : Channel.Registry LState LUpdate
 channels =
     Channel.custom
         { channelOf = \_ -> "log"
         , combine =
             \_ head tail ->
-                -- Append channel: fold all concurrent writes in order.
                 Ok (Log (String.join "," (List.map (\(Log s) -> s) (head :: tail))))
         , apply = \(Log s) state -> Ok { state | log = state.log ++ String.split "," s }
         }
 
 
+{-| An empty graph definition that has the log registry and nothing else, from
+which every test graph is built.
+-}
 base : GraphDefinition String LState LUpdate LEvent LEffect
 base =
     Superstep.empty (GraphVersion 1) |> Superstep.withChannels channels
 
 
-{-| A long-lived listener: reacts to routed `Ping`s, deactivates on `Stop`.
+{-| A node that stays active until told to stop.
+
+It writes `"up"` when activated and `"ping:<tag>"` for each `Ping`. `Arm`
+requests a 5000 ms timer with the id `"deadline"`, and the timer's firing
+writes `"timeout"`. `Stop` writes `"down"` and leaves the active set with
+`BecomeInactive`. Anything else is ignored, and the node stays active.
+
 -}
 listener : Node.Node String LState LUpdate LEvent LEffect
 listener =
@@ -84,7 +171,8 @@ listener =
         )
 
 
-{-| A second listener that reacts to internal `Pong`s published by a relay.
+{-| A node that stays active and writes `"pong:<tag>"` for each `Pong` it
+receives, and ignores everything else.
 -}
 ponger : Node.Node String LState LUpdate LEvent LEffect
 ponger =
@@ -99,7 +187,8 @@ ponger =
         )
 
 
-{-| A relay: republishes each `Ping` as a `Pong` (internal event).
+{-| A node that stays active and publishes a `Pong` with the same tag for each
+`Ping` it receives. It writes nothing to the log.
 -}
 relay : Node.Node String LState LUpdate LEvent LEffect
 relay =
@@ -114,6 +203,8 @@ relay =
         )
 
 
+{-| Returns whether `e` is a `Ping`.
+-}
 isPing : LEvent -> Bool
 isPing e =
     case e of
@@ -124,6 +215,8 @@ isPing e =
             False
 
 
+{-| Returns whether `e` is a `Pong`.
+-}
 isPong : LEvent -> Bool
 isPong e =
     case e of
@@ -134,24 +227,38 @@ isPong e =
             False
 
 
+{-| Compiles `def`, using each node's `String` id as its node key. A rejected
+definition gives the messages of its validation findings, joined into one
+string.
+-}
 compileL : GraphDefinition String LState LUpdate LEvent LEffect -> Result String (CompiledGraph String LState LUpdate LEvent LEffect)
 compileL def =
     Superstep.compileOrError identity def
         |> Result.mapError (\fs -> String.join "; " (List.map .message fs))
 
 
+{-| Starts an execution of `graph` with an empty log, giving the message of any
+runtime error.
+-}
 startL : CompiledGraph String LState LUpdate LEvent LEffect -> Result String (Runtime.Reduction String LState LEvent LEffect)
 startL graph =
     Runtime.start graph (ExecutionId "life") { log = [] }
         |> Result.mapError Runtime.runtimeErrorToString
 
 
+{-| Feeds `input` to the execution in the reduction `r`, giving the next
+reduction or the message of any runtime error. The reduction comes last so
+that calls can be chained with `Result.andThen`.
+-}
 feed : CompiledGraph String LState LUpdate LEvent LEffect -> RuntimeInput LEvent -> Runtime.Reduction String LState LEvent LEffect -> Result String (Runtime.Reduction String LState LEvent LEffect)
 feed graph input r =
     Runtime.reduce graph input r.execution
         |> Result.mapError Runtime.runtimeErrorToString
 
 
+{-| A graph whose one node, `listener`, is a start node and is the target of
+routes for `Ping`, `Stop` and `Arm`. No route matches `Pong`.
+-}
 listenerGraph : GraphDefinition String LState LUpdate LEvent LEffect
 listenerGraph =
     base
@@ -162,6 +269,8 @@ listenerGraph =
         |> Superstep.route "arm" (\e -> e == Arm) "listener"
 
 
+{-| The lifecycle tests, as listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "General-model lifecycle semantics"
@@ -328,7 +437,6 @@ suite =
                         startL graph
                             |> Result.andThen
                                 (\r1 ->
-                                    -- Alive listener + open barrier: Listening, d not fired.
                                     if Runtime.status r1.execution /= Listening then
                                         Err "expected Listening while the barrier is open"
 
@@ -376,6 +484,9 @@ suite =
         ]
 
 
+{-| Returns whether a trace event records a timer firing that was ignored as
+stale.
+-}
 isStaleTimer : TraceEvent String -> Bool
 isStaleTimer ev =
     case ev of
@@ -386,6 +497,9 @@ isStaleTimer ev =
             False
 
 
+{-| Returns whether a status is the failure the engine reports when a join
+barrier is left that can no longer fire.
+-}
 isUnsatisfiableFailure : ExecutionStatus -> Bool
 isUnsatisfiableFailure s =
     case s of
@@ -396,6 +510,9 @@ isUnsatisfiableFailure s =
             False
 
 
+{-| Compiles `def` and runs `check` on the compiled graph, or fails the test
+with the validation findings' messages if it does not compile.
+-}
 withGraph :
     GraphDefinition String LState LUpdate LEvent LEffect
     -> (CompiledGraph String LState LUpdate LEvent LEffect -> Expect.Expectation)

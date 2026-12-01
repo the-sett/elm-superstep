@@ -1,20 +1,23 @@
 {
   "name": "elm-superstep",
   "version": "1.0.0",
-  "main": "index.js",
+  "private": true,
+  "description": "Build and test tooling for the-sett/elm-superstep",
+  "license": "BSD-3-Clause",
+  "packageManager": "pnpm@9.15.9",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "description": "",
-  "dependencies": {
-    "elm": "^0.19.1-6",
-    "elm-test": "^0.19.1-revision12"
+    "preview": "elm-doc-preview",
+    "check": "./check.sh",
+    "test": "./test.sh"
   },
   "devDependencies": {
-    "puppeteer-core": "^24.43.1",
-    "xhr2": "^0.2.1"
+    "elm": "0.19.1-6",
+    "elm-doc-preview": "^6.0.1",
+    "elm-test": "0.19.1-revision12"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "elm"
+    ]
   }
 }

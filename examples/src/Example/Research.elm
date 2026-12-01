@@ -5,20 +5,58 @@ module Example.Research exposing
     , codecs
     )
 
-{-| The research-assistant workflow — the LLM application as **one branch of
-the design space**, built entirely on the general graph's `Superstep.Task` layer
-(`graph-general.md` §20; the workflow itself is the original design's §20
-example).
+{-| A research assistant written as a Superstep graph, complete enough to be
+run, persisted and inspected, and small enough to be run deterministically
+without any real external service.
 
-    START → Plan → { SearchWeb ∥ SearchDocuments } → (join) Combine
-          → Draft → Review → { revise ↺ Draft | Approval | Publish } → END
+The workflow takes a research request, plans it, searches two sources at once,
+writes a draft from what it found, and has the draft reviewed. A poor review of
+the first draft sends it back for a second, a middling review asks a person to
+approve the draft, and anything else publishes it.
 
-It exercises: waiting on effects, snapshot-isolated parallel branches, a
-deterministic join barrier, a conditional revision loop, a human-in-the-loop
-interrupt, engine-level retries (transport failures fold into `EffectFailed`
-events), and durable state. A pure stub interpreter feeds canned results so
-the whole thing runs deterministically end to end. The graph engine never
-learns that any of these effects are LLM calls.
+    Plan → SearchWeb and SearchDocuments, in parallel
+         → Combine, once both searches have completed
+         → Draft → Review
+    Review → Draft, Approval or Publish
+    Approval → Publish, or the end of the run
+
+The engine runs a graph of nodes, and each node here is a handler for the
+events one instance of it receives. The graph is built from a few ideas.
+
+An _effect_ is a value describing external work, such as a search, that a node
+asks the host to carry out. The engine does not interpret it. The host hands
+back an `Event` as the effect's result, and that result is delivered to the
+node that asked. Every node here except `Combine` and `Approval` asks for one
+effect when it starts and completes when the matching result arrives.
+
+State is held in one `State` record and written only through `Update` values.
+Each update belongs to a _channel_, and the updates made to one channel within
+one commit are combined before they are applied. The two searches both write
+findings, so that channel appends. Every other channel accepts one write per
+commit, and a second is reported as a conflict rather than silently lost.
+
+A _join_ schedules a node once all of its sources have completed. `Combine` is
+scheduled by a join over the two searches, so drafting starts only once both
+sets of findings are in state.
+
+An _interrupt_ suspends a node until someone outside the run resumes it with a
+value. `Approval` suspends on one, carrying the draft, and reads the value it
+is resumed with as a yes or no.
+
+Where the run goes after `Review` and `Approval` is decided by predicates over
+the committed state, not by the nodes themselves. The `Phase` in state records
+how far the run has got, and nothing in the graph reads it.
+
+Every node that asks for an effect turns an `EffectFailed` result into a node
+failure, and is allowed up to three attempts when that failure is classed as
+transient, a timeout or rate limiting. The stand-in host here, `stubInterpret`,
+answers every effect successfully, so no run driven by it fails an effect or
+retries a node.
+
+The rest of the module is the machinery to run the workflow without a real
+host (`stubInterpret`, `drive` and `demo`) and the JSON codecs that
+`Superstep.Persistence` needs to save and restore an execution of it
+(`codecs`).
 
 @docs NodeId, Phase, State, Update, Event, Effect
 @docs nodeKey, nodeIdFromKey, initialState, reducers, definition, compiledGraph
@@ -42,7 +80,13 @@ import Json.Encode as E
 -- DOMAIN TYPES ----------------------------------------------------------------
 
 
-{-| The nodes of the research workflow.
+{-| The steps of the research workflow, one for each node in the graph.
+
+`Combine` asks for no effect. It is the point where the two searches meet, and
+it completes as soon as it is activated.
+
+`Approval` asks for no effect either. It waits on a person's decision.
+
 -}
 type NodeId
     = Plan
@@ -55,7 +99,23 @@ type NodeId
     | Publish
 
 
-{-| The workflow phase recorded in shared state, for progress reporting.
+{-| How far a run has got, as recorded in its state for anyone watching it.
+Nothing in the graph reads it; routing depends on the review score, the number
+of drafts and the approval decision instead.
+
+A run is `New` until `Plan` starts. Each of `Planning`, `Drafting`, `Reviewing`,
+`AwaitingHuman` and `Publishing` is written when the node of that step starts.
+
+`Reviewing` carries the number of drafts written so far, which is the review
+round, counting from 1.
+
+`AwaitingHuman` stays in place if the approver declines, because a declined
+draft ends the run without writing any other phase.
+
+`Done` is written when `Publish` completes.
+
+`Rejected` has a codec but is never written by this workflow.
+
 -}
 type Phase
     = New
@@ -68,7 +128,14 @@ type Phase
     | Rejected
 
 
-{-| The shared, typed state threaded through the whole workflow.
+{-| Everything one run of the workflow knows, from the request it was given to
+the address of the publication it produced.
+
+Each `Maybe` field is `Nothing` until the step that fills it has completed.
+`findings` gathers the findings of both searches, in the order they were
+committed. After a revision, `draft` and `review` hold only the latest draft and
+its score.
+
 -}
 type alias State =
     { request : String
@@ -77,13 +144,19 @@ type alias State =
     , findings : List String
     , draft : Maybe String
     , review : Maybe Int
-    , publication : Maybe String
-    , drafts : Int
+    , publication : Maybe String -- the address the draft was published at
+    , drafts : Int -- how many drafts have been written
     , approved : Maybe Bool
     }
 
 
-{-| A partial, typed update a node writes; the channel registry groups these.
+{-| A single write to one part of `State`, which is the only way a node changes
+it. Each constructor writes one field and has a channel of its own.
+
+`AddFindings` appends to `findings` rather than replacing them.
+
+`BumpDraft` adds one to the count of drafts written.
+
 -}
 type Update
     = SetPhase Phase
@@ -96,10 +169,19 @@ type Update
     | SetApproval Bool
 
 
-{-| An external result delivered back to a waiting node. `EffectFailed` is
-how an interpreter folds a transport failure (an HTTP error, an API outage)
-into the event stream: the receiving node converts it into a node failure,
-and its retry policy decides what happens next.
+{-| The result of an effect, as the host hands it back to the node that asked
+for it. Each constructor but the last answers one kind of `Effect`.
+
+`ReviewReturned` carries the review's score. A first draft scoring below 60 is
+sent back for revision, a draft scoring 60 to 84 goes to a person for approval,
+and any other draft is published.
+
+`PublishReturned` carries the address the draft was published at.
+
+`EffectFailed` is how a host reports that an effect could not be carried out,
+whichever effect it was. The node that receives it fails with the given class
+and reason, and its retry policy decides whether it runs again.
+
 -}
 type Event
     = PlanReturned String
@@ -111,7 +193,14 @@ type Event
     | EffectFailed Node.FailureClass String
 
 
-{-| A description of external work a node requests; the host interprets it.
+{-| A piece of external work a node asks the host to carry out.
+
+`RequestPlan` carries the research request. `SearchWebFor` and `SearchDocsFor`
+carry the plan, and `RequestReview` and `PublishDraft` carry the draft.
+
+`RequestDraft` carries nothing, so the findings the draft is to be written from
+are not part of the request.
+
 -}
 type Effect
     = RequestPlan String
@@ -122,7 +211,8 @@ type Effect
     | PublishDraft String
 
 
-{-| The stable string key for a node id.
+{-| Returns the node key for a node id: the string the engine keys its records
+by and the persistence codecs write. `nodeIdFromKey` is its inverse.
 -}
 nodeKey : NodeId -> String
 nodeKey id =
@@ -152,8 +242,8 @@ nodeKey id =
             "publish"
 
 
-{-| Recover a node id from its stable key (used when decoding persisted
-state).
+{-| Returns the node id whose `nodeKey` is `key`, or `Nothing` if no node has
+that key.
 -}
 nodeIdFromKey : String -> Maybe NodeId
 nodeIdFromKey key =
@@ -186,7 +276,8 @@ nodeIdFromKey key =
             Nothing
 
 
-{-| The initial state for a given research request.
+{-| Returns the state a run starts from for `request`: phase `New`, no drafts,
+and every other field empty.
 -}
 initialState : String -> State
 initialState request =
@@ -206,8 +297,15 @@ initialState request =
 -- CHANNELS --------------------------------------------------------------------
 
 
-{-| The channel registry: `findings` is an append channel — parallel searches
-union their results; every other channel is a singleton.
+{-| The channel registry for `State`: the rules for how updates are grouped,
+combined and applied.
+
+`findings` is the only channel that accepts several writes in one commit. They
+are concatenated in the order the engine commits them, and the result is
+appended to what is already there, so findings accumulate and duplicates are
+kept. Every other channel accepts one write per commit and reports a second as
+a conflict, which stops the commit.
+
 -}
 reducers : Channel.Registry State Update
 reducers =
@@ -218,6 +316,8 @@ reducers =
         }
 
 
+{-| Returns the channel an update writes to.
+-}
 channelOf : Update -> Channel.ChannelId
 channelOf update =
     case update of
@@ -246,6 +346,10 @@ channelOf update =
             "approval"
 
 
+{-| Combines every update written to `channel` in one commit into a single
+update. `findings` updates are concatenated into one `AddFindings`; on any other
+channel, more than one update is a conflict.
+-}
 combine : Channel.ChannelId -> Update -> List Update -> Result Channel.StateConflict Update
 combine channel head tail =
     case channel of
@@ -259,6 +363,9 @@ combine channel head tail =
             Channel.requireExactlyOne channel head tail
 
 
+{-| Returns the findings an `AddFindings` update carries, or none for any other
+update.
+-}
 findingsOf : Update -> List String
 findingsOf update =
     case update of
@@ -269,6 +376,9 @@ findingsOf update =
             []
 
 
+{-| Returns `state` with one combined update written into it. It never reports a
+conflict.
+-}
 apply : Update -> State -> Result Channel.StateConflict State
 apply update state =
     Ok <|
@@ -302,9 +412,13 @@ apply update state =
 -- NODES -----------------------------------------------------------------------
 
 
-{-| Fold a transport failure (`EffectFailed`) into a node failure — letting
-the node's retry policy drive re-attempts — and dispatch anything else to the
-matcher (`Nothing` = ignore).
+{-| Returns a result callback for a task node that fails the node on
+`EffectFailed`, with that event's class and reason, and hands every other event
+to `match`.
+
+A failure is judged by the node's retry policy. `match` returns `Nothing` for an
+event the node has no use for, which leaves the instance waiting.
+
 -}
 onResultOr :
     (Event -> Maybe (Node.NodeReaction NodeId Update Event Effect))
@@ -320,6 +434,9 @@ onResultOr match event _ =
             match event
 
 
+{-| The `Plan` node. It asks for a plan for the request and completes by writing
+the plan it is given.
+-}
 planNode : Node.Node NodeId State Update Event Effect
 planNode =
     Task.node Plan
@@ -339,6 +456,9 @@ planNode =
         |> Task.build
 
 
+{-| The `SearchWeb` node. It asks for a web search for the plan and completes
+by adding the findings it is given.
+-}
 searchWebNode : Node.Node NodeId State Update Event Effect
 searchWebNode =
     Task.node SearchWeb
@@ -358,6 +478,9 @@ searchWebNode =
         |> Task.build
 
 
+{-| The `SearchDocuments` node. It asks for a document search for the plan and
+completes by adding the findings it is given.
+-}
 searchDocumentsNode : Node.Node NodeId State Update Event Effect
 searchDocumentsNode =
     Task.node SearchDocuments
@@ -377,13 +500,18 @@ searchDocumentsNode =
         |> Task.build
 
 
+{-| The `Combine` node, which completes as soon as it is activated and writes
+nothing. The join activates it once both searches have completed, so its
+completion is the point from which drafting follows.
+-}
 combineNode : Node.Node NodeId State Update Event Effect
 combineNode =
-    -- A pure join point: it completes immediately once both searches have
-    -- merged their findings into shared state.
     Task.node Combine (\_ -> Node.complete []) |> Task.build
 
 
+{-| The `Draft` node. It asks for a draft and completes by writing the draft it
+is given and counting it.
+-}
 draftNode : Node.Node NodeId State Update Event Effect
 draftNode =
     Task.node Draft
@@ -403,6 +531,9 @@ draftNode =
         |> Task.build
 
 
+{-| The `Review` node. It asks for a review of the latest draft and completes by
+writing the score it is given.
+-}
 reviewNode : Node.Node NodeId State Update Event Effect
 reviewNode =
     Task.node Review
@@ -422,6 +553,14 @@ reviewNode =
         |> Task.build
 
 
+{-| The `Approval` node. It suspends on an interrupt of kind `"approval"` that
+carries the draft as a JSON string and is meant for a reviewer, and completes
+by recording the decision it is resumed with.
+
+The decision must be a JSON boolean. Any other value fails the node
+permanently, and so fails the run, because this node is never retried.
+
+-}
 approvalNode : Node.Node NodeId State Update Event Effect
 approvalNode =
     Task.approval Approval
@@ -440,6 +579,9 @@ approvalNode =
         }
 
 
+{-| The `Publish` node. It asks for the draft to be published and completes by
+writing the address it is given and the phase `Done`.
+-}
 publishNode : Node.Node NodeId State Update Event Effect
 publishNode =
     Task.node Publish
@@ -463,6 +605,10 @@ publishNode =
 -- PREDICATES ------------------------------------------------------------------
 
 
+{-| Tells whether the latest draft goes back to be written again: its score is
+below 60 and fewer than two drafts have been written. A low score on the
+second draft does not send it back.
+-}
 needsRevision : State -> Bool
 needsRevision state =
     case state.review of
@@ -473,6 +619,9 @@ needsRevision state =
             False
 
 
+{-| Tells whether the latest draft needs a person's approval, which it does when
+its score is from 60 to 84.
+-}
 needsApproval : State -> Bool
 needsApproval state =
     case state.review of
@@ -483,6 +632,8 @@ needsApproval state =
             False
 
 
+{-| Tells whether the person asked has approved the draft.
+-}
 wasApproved : State -> Bool
 wasApproved state =
     state.approved == Just True
@@ -492,7 +643,20 @@ wasApproved state =
 -- GRAPH -----------------------------------------------------------------------
 
 
-{-| The research workflow as an inspectable `GraphDefinition`.
+{-| The research workflow as a graph definition, before it is checked and
+compiled.
+
+`Plan` starts every run and fans out to the two searches. A join over the
+searches schedules `Combine`, which leads to `Draft` and then `Review`.
+
+After `Review`, the first of these that holds decides what comes next. A draft
+that needs revision goes back to `Draft`. One that needs approval goes to
+`Approval`. Any other goes to `Publish`, so a second draft that scores below 60
+is published without approval.
+
+After `Approval`, an approved draft goes to `Publish`, and a declined one ends
+the run there. `Publish` is an end of the graph.
+
 -}
 definition : Superstep.GraphDefinition NodeId State Update Event Effect
 definition =
@@ -523,7 +687,8 @@ definition =
         |> Superstep.endAt Publish
 
 
-{-| The compiled, validated workflow ready to execute.
+{-| The workflow compiled with `nodeKey`, ready to run, or the error findings
+that stopped it compiling. Warnings are discarded.
 -}
 compiledGraph : Result (List (Superstep.ValidationFinding NodeId)) (CompiledGraph NodeId State Update Event Effect)
 compiledGraph =
@@ -534,9 +699,12 @@ compiledGraph =
 -- STUB INTERPRETER + DRIVER ----------------------------------------------------
 
 
-{-| A pure, deterministic stand-in for the external effect interpreter. A
-real host would perform I/O and deliver results asynchronously; here every
-effect resolves to a canned successful result.
+{-| Returns a fixed, successful result for an effect, in place of a host that
+would carry the work out.
+
+The review score is always 70, so a run driven by these results goes from
+`Review` to `Approval` and never revises a draft. No effect ever fails.
+
 -}
 stubInterpret : Effect -> Event
 stubInterpret effect =
@@ -560,9 +728,19 @@ stubInterpret effect =
             PublishReturned "https://example.test/publications/1"
 
 
-{-| Drive an execution to a terminal state by resolving every requested
-effect via `stubInterpret` and approving every interrupt. Returns the final
-execution and the accumulated trace stream. `fuel` bounds the loop.
+{-| Runs `exec` forward by answering what it waits on, and returns the execution
+it stops at with `trace` extended by every trace event produced along the way.
+
+Each step feeds the execution one input. While it is waiting for effects, the
+input is the `stubInterpret` result for one pending effect. While it is
+interrupted, the input resumes one interrupt with `true`, which approves it.
+At most `fuel` inputs are fed.
+
+It stops, returning `Ok`, at any status other than those two, which includes
+`Listening` as well as the terminal ones, and also when `fuel` runs out, so an
+`Ok` result is not necessarily finished. It returns the first `RuntimeError`
+that `reduce` reports.
+
 -}
 drive :
     CompiledGraph NodeId State Update Event Effect
@@ -599,12 +777,11 @@ drive graph exec trace fuel =
                         Ok ( exec, trace )
 
             _ ->
-                -- Quiescent or terminal: nothing to feed.
                 Ok ( exec, trace )
 
 
-{-| The outcome of running `demo`: the final state, terminal status and the
-trace stream.
+{-| The outcome of `demo`: the state and status the run stopped at, and every
+trace event it produced from the start.
 -}
 type alias DemoResult =
     { finalState : State
@@ -613,7 +790,14 @@ type alias DemoResult =
     }
 
 
-{-| Run the whole workflow end to end from a fresh execution.
+{-| The outcome of running the workflow from its start for a fixed request,
+using `drive` with enough fuel for 500 inputs.
+
+It is an `Err` with a message if the graph does not compile, or if
+`Runtime.start` or any later input is rejected by the engine. Because every
+effect succeeds with a review score of 70 and the approval is granted, the run
+goes through `Approval` to `Publish` without revising or retrying anything.
+
 -}
 demo : Result String DemoResult
 demo =
@@ -643,9 +827,9 @@ demo =
 -- CODECS (for durable persistence) ---------------------------------------------
 
 
-{-| The JSON codecs for this example's node ids, state, events and effects,
-used for durable persistence (events appear in the execution's queue and in
-persisted input logs).
+{-| The JSON codecs `Superstep.Persistence` needs to encode and decode an
+execution of this workflow and the inputs fed to it. A node id is written as its
+`nodeKey`, and an unknown key fails to decode.
 -}
 codecs : Persistence.Codecs NodeId State Event Effect
 codecs =
@@ -678,6 +862,9 @@ codecs =
     }
 
 
+{-| Encodes a state as a JSON object with one field per record field, and
+`null` for `Nothing`.
+-}
 encodeState : State -> E.Value
 encodeState state =
     E.object
@@ -693,6 +880,8 @@ encodeState state =
         ]
 
 
+{-| A decoder for a state as `encodeState` writes it.
+-}
 stateDecoder : D.Decoder State
 stateDecoder =
     D.map8
@@ -719,6 +908,9 @@ stateDecoder =
         |> andMapD (D.field "approved" (D.nullable D.bool))
 
 
+{-| Encodes a phase as an object whose `tag` names the constructor, with the
+round of `Reviewing` in a `round` field.
+-}
 encodePhase : Phase -> E.Value
 encodePhase phase =
     case phase of
@@ -747,6 +939,8 @@ encodePhase phase =
             E.object [ ( "tag", E.string "rejected" ) ]
 
 
+{-| A decoder for a phase as `encodePhase` writes it. An unknown tag fails.
+-}
 phaseDecoder : D.Decoder Phase
 phaseDecoder =
     D.field "tag" D.string
@@ -782,6 +976,9 @@ phaseDecoder =
             )
 
 
+{-| Encodes an event as an object whose `tag` names the constructor, with its
+payload in named fields.
+-}
 encodeEvent : Event -> E.Value
 encodeEvent event =
     case event of
@@ -811,6 +1008,8 @@ encodeEvent event =
                 ]
 
 
+{-| A decoder for an event as `encodeEvent` writes it. An unknown tag fails.
+-}
 eventCodecDecoder : D.Decoder Event
 eventCodecDecoder =
     D.field "tag" D.string
@@ -845,6 +1044,8 @@ eventCodecDecoder =
             )
 
 
+{-| Returns the string a failure class is written as in JSON.
+-}
 failureClassKey : Node.FailureClass -> String
 failureClassKey class =
     case class of
@@ -864,6 +1065,9 @@ failureClassKey class =
             "cancelled"
 
 
+{-| A decoder for a failure class as `failureClassKey` writes it. An unknown
+string fails.
+-}
 failureClassDecoder : D.Decoder Node.FailureClass
 failureClassDecoder =
     D.string
@@ -890,6 +1094,9 @@ failureClassDecoder =
             )
 
 
+{-| Encodes an effect as an object whose `tag` names the constructor, with its
+payload in named fields.
+-}
 encodeEffect : Effect -> E.Value
 encodeEffect effect =
     case effect of
@@ -912,6 +1119,8 @@ encodeEffect effect =
             E.object [ ( "tag", E.string "publishDraft" ), ( "draft", E.string draft ) ]
 
 
+{-| A decoder for an effect as `encodeEffect` writes it. An unknown tag fails.
+-}
 effectDecoder : D.Decoder Effect
 effectDecoder =
     D.field "tag" D.string
@@ -941,6 +1150,8 @@ effectDecoder =
             )
 
 
+{-| Encodes a `Maybe` with `enc`, writing `Nothing` as `null`.
+-}
 maybe : (a -> E.Value) -> Maybe a -> E.Value
 maybe enc m =
     case m of
@@ -951,6 +1162,10 @@ maybe enc m =
             E.null
 
 
+{-| Produces a decoder that applies the function decoded by the second decoder
+to the value decoded by the first. It adds a ninth field to `D.map8`, which is
+as many as `Json.Decode` maps directly.
+-}
 andMapD : D.Decoder a -> D.Decoder (a -> b) -> D.Decoder b
 andMapD =
     D.map2 (\a f -> f a)

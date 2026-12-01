@@ -4,14 +4,31 @@ module Superstep.Task exposing
     , after
     )
 
-{-| One-shot workflow nodes, rebuilt as a library over the event-reducer
-model — the proof that the earlier design's task nodes are a *special case*
-of the general compute graph, not its foundation.
+{-| Many nodes do one piece of work: when they start they ask for something to
+be done, wait for the answer, and then finish. This module lets such a node be
+written as three callbacks, one for each thing that can happen to it, instead
+of as a handler that matches on every kind of `Superstep.Node.RuntimeEvent`.
 
-A task node runs when activated, typically requests effects and awaits their
-results, and completes (or fails, or suspends on an interrupt). `build`
-compiles the familiar `run`/`onResult`/`onResume` shape down to an ordinary
-`Superstep.Node.Node` whose reducer dispatches on the delivered `RuntimeEvent`:
+A _task node_ is a `TaskNode` record, created with `node` and adjusted with the
+`with` functions. `build` turns it into an ordinary `Superstep.Node.Node`,
+which is all the engine ever sees.
+
+The three callbacks divide the runtime events between them. `run` is handed
+`Activated`, the event every instance receives first. `onResult` is handed the
+event carried by `EffectCompleted`, the result of an effect the instance asked
+for, and the event carried by `External`, an event delivered by a route. It
+cannot tell the two apart. `onResume` is handed the value an interrupt was
+resumed with, after the instance suspended. `TimerElapsed` reaches no callback,
+so a task node ignores its own timers.
+
+A task node is _one-shot_ in intent: it is meant to finish once. This is a
+convention that the types do not enforce. A callback may return any
+`Superstep.Node.NodeReaction`, and one that keeps the instance active, such as
+`Superstep.Node.request` or `Superstep.Node.ignore`, leaves it waiting for
+more. An instance that is never completed does not follow its control edges.
+
+Here is a task node that asks for a source to be read, and completes by
+writing the text it is given back:
 
     Superstep.Task.node Parse
         (\ctx -> Node.request [ SetPhase Parsing ] [ ReadSource ctx.state.path ])
@@ -26,12 +43,25 @@ compiles the familiar `run`/`onResult`/`onResume` shape down to an ordinary
             )
         |> Superstep.Task.build
 
-Reactions are built with the `Superstep.Node` helpers (`complete`, `request`,
-`completeWith`, `suspend`, `failWith`); `await` is a task-vocabulary alias
-for `request`.
+The callbacks build their reactions with the `Superstep.Node` builders, such as
+`complete`, `request`, `completeWith`, `suspend` and `failWith`.
+
+
+# Building a task node
 
 @docs TaskNode, node, withOnResult, withOnResume, withRetry, build
+
+
+# Reactions and ready-made nodes
+
+`await` is `Superstep.Node.request` under another name. `approval` is a
+complete node that waits for a decision from outside the execution.
+
 @docs await, approval
+
+
+# Sequencing
+
 @docs after
 
 -}
@@ -48,9 +78,16 @@ import Superstep.Node as Node
 import Json.Decode
 
 
-{-| A one-shot node under construction: what to do on activation, how to
-interpret delivered events (results), how to resume from an interrupt, and
-the retry policy.
+{-| A task node under construction: its identifier, its three callbacks, and
+the retry policy the built node is given.
+
+`onResult` returns `Nothing` for an event it has no use for. The instance is
+then left as it was, active and with nothing written, so it goes on receiving
+routed events and the results of any effects still outstanding.
+
+`id` is replaced by the identifier `Superstep.addNode` is given, as it is for
+any `Superstep.Node.Node`.
+
 -}
 type alias TaskNode nodeId state update event effect =
     { id : nodeId
@@ -61,8 +98,13 @@ type alias TaskNode nodeId state update event effect =
     }
 
 
-{-| Begin a task node from its id and activation behaviour. Defaults: ignore
-delivered events, fail on resume, no retries.
+{-| Creates a task node from its identifier and its `run` callback.
+
+Until they are replaced, the other parts are an `onResult` that returns
+`Nothing` for every event, an `onResume` that fails the instance with a
+`Permanent` failure whose reason is "node does not support resume", and
+`Superstep.Node.noRetry`.
+
 -}
 node :
     nodeId
@@ -77,9 +119,15 @@ node id run =
     }
 
 
-{-| How the node interprets a delivered event (an effect result, or a routed
-event). `Nothing` means "not for me": the event is ignored and the node keeps
-waiting.
+{-| Returns the task with its result callback replaced by `onResult`.
+
+`onResult` is handed the event from every effect result and every routed event
+that reaches the instance, with no way to tell which it was. Returning
+`Nothing` leaves the instance active with nothing written. It does not end the
+wait: if no effect is still outstanding, the instance stays active, and from
+then on only routed events can reach `onResult`. The instance's timers still
+fire and are handed to the node, but `build` ignores them.
+
 -}
 withOnResult :
     (event -> NodeContext nodeId state -> Maybe (NodeReaction nodeId update event effect))
@@ -89,7 +137,12 @@ withOnResult onResult task =
     { task | onResult = onResult }
 
 
-{-| How the node reacts to an interrupt resumption.
+{-| Returns the task with its resume callback replaced by `onResume`, which is
+handed the value the instance's interrupt is resumed with.
+
+It is called only for an instance that suspended, so it matters only when
+`run` or `onResult` can return a suspending reaction.
+
 -}
 withOnResume :
     (Json.Decode.Value -> NodeContext nodeId state -> NodeReaction nodeId update event effect)
@@ -99,14 +152,25 @@ withOnResume onResume task =
     { task | onResume = onResume }
 
 
-{-| Set the retry policy consulted when the task fails.
+{-| Returns the task with its retry policy replaced by `policy`.
+
+A retried instance starts again from `Activated`, so `run` is called again,
+with `attempt` in its context one higher. This holds whichever callback failed.
+
 -}
 withRetry : RetryPolicy -> TaskNode nodeId state update event effect -> TaskNode nodeId state update event effect
 withRetry policy task =
     { task | retry = policy }
 
 
-{-| Compile the task down to an ordinary graph node.
+{-| Builds the ordinary node for a task, with the task's identifier and retry
+policy.
+
+Its handler passes `Activated` to `run`, the event carried by `EffectCompleted`
+or `External` to `onResult`, and the value carried by `Resumed` to `onResume`.
+An event that `onResult` returns `Nothing` for, and every `TimerElapsed`, gets
+`Superstep.Node.ignore`, which leaves the instance active and writes nothing.
+
 -}
 build : TaskNode nodeId state update event effect -> Node nodeId state update event effect
 build task =
@@ -133,16 +197,28 @@ build task =
         |> Node.withRetry task.retry
 
 
-{-| Request effects and await their results: task-vocabulary alias of
-`Superstep.Node.request`.
+{-| Returns a reaction that writes the given updates, asks for the given
+effects, and leaves the instance active so that their results reach
+`onResult`. It is `Superstep.Node.request` under another name.
 -}
 await : List update -> List effect -> NodeReaction nodeId update event effect
 await =
     Node.request
 
 
-{-| A human-in-the-loop approval node: suspends on activation exposing a
-payload, and reacts to the resume decision.
+{-| Builds a node that waits for a decision from outside the execution, such as
+a person approving a draft.
+
+When activated, it writes what `updates` returns for the context and suspends
+with an interrupt made from `kind`, `payload` and `resumableBy`. When that
+interrupt is resumed, `onDecision` is handed the value it was resumed with, and
+its reaction decides what happens next. If that reaction leaves the instance
+active, routed events and effect results that reach it later are ignored. The
+node as `approval` builds it has no retry policy (`Superstep.Node.noRetry`).
+
+The engine does not check `resumableBy`. It is there for whoever resumes the
+interrupt.
+
 -}
 approval :
     nodeId
@@ -167,8 +243,9 @@ approval id config =
         |> build
 
 
-{-| Workflow-vocabulary alias of `Superstep.connect`: run `to` after `from`
-completes.
+{-| Adds, as `after from to`, a control edge that schedules `to` every time an
+instance of `from` completes, unless that completion ends its branch. It is
+`Superstep.connect` under another name.
 -}
 after :
     nodeId

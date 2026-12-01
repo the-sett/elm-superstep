@@ -8,6 +8,7 @@ module Superstep exposing
     , connect, connectWhen, fork, route
     , branchAll, branch, when, otherwise, endOtherwise, finishWhen
     , joinAll, joinAny, joinAtLeast, joinWith
+    , joinRegion, joinRegionWith
     , endAt, endWhen
     , CompiledGraph
     , ValidationFinding, ValidationSeverity(..)
@@ -17,25 +18,120 @@ module Superstep exposing
     , startRules, nodeOrder, allEdges, allJoins, allRoutes, nodeKeys
     )
 
-{-| The compute-graph definition DSL, compiler and validator.
+{-| A program for the superstep engine is written as a graph, and this module is
+where that graph is stated and checked before anything runs it.
 
-A `GraphDefinition` is an explicit, inspectable event-driven program: nodes
-(pure event reducers), control edges, event-routing edges, forks, joins,
-start rules and terminal conditions. It is untrusted data built with a
-declarative, pipeline-friendly DSL; `compile` validates it and produces an
-indexed `CompiledGraph`, and only a compiled graph may execute.
+A graph is a set of nodes and the connections between them. A node is a pure
+handler, described in `Superstep.Node`: it is handed an event and a read-only
+view of the state, and it returns the updates, effects and scheduling requests
+it wants. Nodes are named by values of the application's `nodeId` type, usually
+a custom type. Elm's dictionaries need comparable keys, so `compile` also takes
+a node-key function, `nodeId -> String`, and the string it gives for a node id
+is that node's **node key**. A compiled graph identifies nodes by their keys
+alone, which is why two nodes with the same key are rejected.
 
-No domain concept appears in this model: LLM calls, HTTP requests, compiler
-passes and human approvals are all just node reducers emitting opaque effect
-values (design `graph-general.md` §4, §19).
+The connections are all data rather than code inside a handler, and there are
+four kinds of them.
+
+A **start rule** says which nodes are scheduled when an execution starts. The
+rules are evaluated once, against the initial state.
+
+An **instance** is one run of a node. It lasts from when it is scheduled until
+it leaves the active set, which it does on any reaction whose disposition is
+not `RemainActive`. In that time it is handed every event that reaches it, and
+a retry reruns the same instance rather than making a new one. A
+**control edge** says what is scheduled after an instance of its source node
+completes, meaning that the instance's handler returned a reaction whose
+disposition is `CompleteActivation`. Edges are evaluated only then, and against
+the state that the completion committed. `connect`, `connectWhen`, `fork` and
+`branchAll` schedule every target whose condition, if it has one, holds, and
+`branch` schedules the first arm that matches. **Ending a branch**, with
+`endAt`, `endWhen`, or a `finishWhen` or `endOtherwise` arm that `branch`
+chooses, means that none of the successors from any of the node's edges are
+scheduled for that completion. The node itself has still run, and any successor
+its handler asked for directly, with `Activate` or `Spawn`, is still scheduled.
+
+A **route** delivers an event to the instances of its target node that are
+already active. A route never schedules anything.
+
+A **join** holds back a destination node until enough instances of its source
+nodes have completed. Joins are counted within a **fan-out group**. When a
+reaction, completing or not, schedules two or more successors, counting edge
+targets and `Activate`/`Spawn` together, they go into a group named by the
+reacting instance, so every fan-out that one instance makes, across all its
+reactions, shares one group. A reaction that schedules a single successor
+passes on its instance's group, and the start nodes share one root group. A
+join keeps one **barrier** in each group, the record of the source instances it
+is counting there, and schedules its destination in that group when it fires.
+Once that barrier has resolved, whatever the outcome, later fan-outs from the
+same instance into the same join are not counted. So the two sides of a diamond
+meet at one join, and fan-outs by different instances into the same join do not
+mix. Two consequences are easy to miss. Sources reached at different fan-out
+depths are in different groups and never meet, and the execution fails when
+nothing else is left to run. A fan-out that schedules no source instance leaves
+nothing for the join to count, and the destination is not scheduled at all.
+
+The definition also carries a channel registry (see `Superstep.Channel`),
+which says how updates from nodes that run together are merged into state, a
+set of `RuntimeLimits`, and a `GraphVersion`. The graph gives no meaning to the
+effects its nodes request: an effect is a value of the application's `effect`
+type, and the graph never looks inside one.
+
+A definition is built by piping an `empty` graph through the functions below.
+Those that add nodes, start rules, edges, routes and joins append them in the
+order they are called, while `withChannels` and `withLimits` replace what was
+set before. The order of addition is the order conditional start rules are
+tried in, and the order `nodeOrder`, `startRules`, `allEdges`, `allRoutes`,
+`allJoins` and `joinsFrom` report.
+
+`compile` checks the definition and, only if it finds no errors, produces a
+`CompiledGraph`. The compiled graph is opaque and `compile`, directly or
+through `compileOrError`, is the only way to get one, so every compiled graph
+has passed those checks.
+
+
+# Definitions
 
 @docs GraphDefinition, StartRule, RuntimeLimits, defaultLimits
+
+
+# Building a graph
+
 @docs empty, withChannels, withLimits, addNode
+
+
+# Start rules
+
 @docs startAt, startWith, startWhen, startOtherwise
+
+
+# Control edges and routes
+
 @docs connect, connectWhen, fork, route
 @docs branchAll, branch, when, otherwise, endOtherwise, finishWhen
-@docs joinAll, joinAny, joinAtLeast, joinWith, endAt, endWhen
+
+
+# Joins
+
+@docs joinAll, joinAny, joinAtLeast, joinWith
+@docs joinRegion, joinRegionWith
+
+
+# Ending a branch
+
+@docs endAt, endWhen
+
+
+# Compiling
+
 @docs CompiledGraph, ValidationFinding, ValidationSeverity, CompileResult, compile, compileOrError
+
+
+# Reading a compiled graph
+
+Every function taking a `String` expects a node key, as produced by the
+node-key function the graph was compiled with.
+
 @docs graphNodeKey, graphVersion, graphLimits, graphChannels
 @docs lookupNode, outgoingOf, joinsFrom, isJoinDestination
 @docs startRules, nodeOrder, allEdges, allJoins, allRoutes, nodeKeys
@@ -59,8 +155,12 @@ import Superstep.Channel exposing (Registry)
 import Set exposing (Set)
 
 
-{-| A graph definition: nodes, control edges, event routes, join barriers,
-start rules, the channel registry, execution limits and a version.
+{-| A program for the engine as written, before it has been checked.
+
+A value is obtained from `empty` and extended by the functions in this module.
+It cannot be run. The only thing that reads it is `compile`, which turns a
+definition without errors into a `CompiledGraph`.
+
 -}
 type GraphDefinition nodeId state update event effect
     = GraphDefinition
@@ -75,9 +175,20 @@ type GraphDefinition nodeId state update event effect
         }
 
 
-{-| How execution enters the graph. `StartAlways` nodes are all scheduled;
-`StartWhen`/`StartOtherwise` form a first-match group evaluated against the
-initial state.
+{-| A rule for scheduling a node when an execution starts, evaluated once
+against the initial state.
+
+`StartAlways` schedules its node every time.
+
+`StartWhen` and `StartOtherwise` are conditional. All the conditional rules in
+a graph, whichever call added them, form one list in the order they were added,
+and only the first rule in that list that matches schedules its node. A
+`StartWhen` matches when its predicate holds.
+
+`StartOtherwise` always matches, so any conditional rule after it is never
+tried. If no conditional rule matches, only the `StartAlways` nodes are
+scheduled.
+
 -}
 type StartRule nodeId state
     = StartAlways nodeId
@@ -85,7 +196,34 @@ type StartRule nodeId state
     | StartOtherwise nodeId
 
 
-{-| Bounds that keep pure reduction from running forever (design §11.5).
+{-| The bounds on how much work an execution of a graph may do. `compile`
+rejects any bound that is zero or negative.
+
+`maxNodeEvaluationsPerReduction` bounds the number of handler calls made by one
+call to `Superstep.Runtime.start` or `Superstep.Runtime.reduce`. It is checked
+before each superstep that runs newly scheduled nodes, and the call returns an
+error once the count has gone over.
+
+`maxActivationsPerSuperstep` bounds how many instances are handed an event in
+one superstep, whether they are being started or receiving a delivery.
+Exceeding it makes the call return an error.
+
+`maxFanOut` bounds how many successors one reaction may schedule, completing or
+not, counting edge targets and `Activate`/`Spawn` together. Exceeding it is not
+an error return: the execution ends with a `Failed` status.
+
+`maxSupersteps` bounds the execution's superstep counter, which counts every
+superstep since the execution started, not only those in one call. It is
+checked before each superstep that runs newly scheduled nodes, and `Nothing`
+means no bound.
+
+The limits do not stop every loop. The evaluation and superstep bounds are
+checked only before a superstep that runs newly scheduled nodes, never before
+one that delivers an event, so a loop made only of deliveries runs for ever.
+An instance that reacts with `RemainActive` and publishes an event that a route
+delivers back to it is such a loop. `maxActivationsPerSuperstep` bounds each of
+those deliveries, but not how many there are.
+
 -}
 type alias RuntimeLimits =
     { maxNodeEvaluationsPerReduction : Int
@@ -95,7 +233,10 @@ type alias RuntimeLimits =
     }
 
 
-{-| Sensible default `RuntimeLimits`.
+{-| The limits every graph has unless `withLimits` replaces them. The
+superstep bound is set, so a loop that keeps scheduling nodes is eventually
+stopped. A loop made only of event deliveries is not, as `RuntimeLimits`
+explains.
 -}
 defaultLimits : RuntimeLimits
 defaultLimits =
@@ -110,8 +251,9 @@ defaultLimits =
 -- CONSTRUCTION -------------------------------------------------------------
 
 
-{-| An empty graph at a given version. Channels must be supplied before
-compile.
+{-| Creates a graph with no nodes, no connections, no channel registry and
+`defaultLimits`, stamped with `version`. It will not compile until
+`withChannels`, a start rule and the nodes it names have been added.
 -}
 empty : GraphVersion -> GraphDefinition nodeId state update event effect
 empty version =
@@ -127,8 +269,8 @@ empty version =
         }
 
 
-{-| Attach the state-channel registry the graph will use. Required before
-compile.
+{-| Sets the channel registry that says how the graph's updates are merged into
+state, replacing any set before. A graph without one does not compile.
 -}
 withChannels :
     Registry state update
@@ -138,7 +280,7 @@ withChannels channels (GraphDefinition g) =
     GraphDefinition { g | channels = Just channels }
 
 
-{-| Override the graph's `RuntimeLimits`.
+{-| Replaces the graph's `RuntimeLimits` with `limits`, all four bounds at once.
 -}
 withLimits :
     RuntimeLimits
@@ -148,8 +290,8 @@ withLimits limits (GraphDefinition g) =
     GraphDefinition { g | limits = limits }
 
 
-{-| Add a node under an identifier. The identifier wins over the definition's
-own `id`, so the two can never disagree.
+{-| Adds a node to the graph under `id`. The node's own `id` field is replaced
+by `id`, so the two cannot disagree.
 -}
 addNode :
     nodeId
@@ -164,7 +306,8 @@ addNode id def (GraphDefinition g) =
 -- STARTS -------------------------------------------------------------------
 
 
-{-| Always schedule this node when execution starts.
+{-| Adds a start rule that schedules the node `id` every time an execution
+starts, whatever the initial state.
 -}
 startAt :
     nodeId
@@ -174,8 +317,12 @@ startAt id (GraphDefinition g) =
     GraphDefinition { g | starts = g.starts ++ [ StartAlways id ] }
 
 
-{-| Add a group of start rules (typically built with `startWhen` /
-`startOtherwise`) evaluated against the initial state.
+{-| Adds `rules` to the graph's start rules, after any already added.
+
+The call does not make a group of its own. Every conditional rule in the graph,
+from this call and any other, is tried in one list, and only the first that
+matches schedules its node, as `StartRule` describes.
+
 -}
 startWith :
     List (StartRule nodeId state)
@@ -185,14 +332,17 @@ startWith rules (GraphDefinition g) =
     GraphDefinition { g | starts = g.starts ++ rules }
 
 
-{-| A start rule scheduling a node when the predicate holds on the initial state.
+{-| Creates a conditional start rule that matches when the predicate holds on
+the initial state, for use with `startWith`.
 -}
 startWhen : (state -> Bool) -> nodeId -> StartRule nodeId state
 startWhen =
     StartWhen
 
 
-{-| A start rule scheduling a node when no earlier `startWhen` in the group matched.
+{-| Creates a conditional start rule that always matches, for use with
+`startWith`. It schedules its node when no conditional rule before it in the
+graph has matched.
 -}
 startOtherwise : nodeId -> StartRule nodeId state
 startOtherwise =
@@ -203,7 +353,8 @@ startOtherwise =
 -- EDGES --------------------------------------------------------------------
 
 
-{-| A direct edge: always route `from` to `to`.
+{-| Adds a control edge that schedules `to` every time an instance of `from`
+completes, unless that completion ends its branch.
 -}
 connect :
     nodeId
@@ -214,8 +365,12 @@ connect from to =
     addEdgeDef (DirectEdge from to)
 
 
-{-| A conditional fan-out edge: route `from` to `to` when the predicate holds
-(independent of any other conditional edge from the same node).
+{-| Adds a control edge that schedules `to` when an instance of `from`
+completes and the predicate holds on the state that completion committed.
+
+Each such edge is decided on its own. Where several from the same node hold,
+all their targets are scheduled.
+
 -}
 connectWhen :
     nodeId
@@ -227,9 +382,13 @@ connectWhen from pred to =
     addEdgeDef (FanOutWhen from pred to)
 
 
-{-| Explicit fork: schedule every listed successor when `from` completes.
-Sugar for one `connect` per target — fan-out grouping (and therefore join
-barriers) works identically however the fan-out is written.
+{-| Adds one `connect` edge from `from` to each of `targets`, so that every one
+of them is scheduled when an instance of `from` completes.
+
+The result is exactly the separate edges. A fan-out group is opened by how many
+successors a completion schedules, not by how the edges were written, so joins
+behave the same either way.
+
 -}
 fork :
     nodeId
@@ -240,9 +399,14 @@ fork from targets def =
     List.foldl (connect from) def targets
 
 
-{-| An event-routing edge: deliver matching external (or `Publish`ed) events
-to the **active** instances of the target node. Routing never activates an
-inactive node. The label names the predicate in diagrams.
+{-| Adds a route that delivers each event for which `matches` holds to every
+active instance of `target`. The events routed are those fed to the execution
+from outside and those a node publishes.
+
+A route never schedules a node. An event that no active instance receives is
+dropped. A predicate cannot be displayed, so `label` names it wherever the
+route is shown or reported.
+
 -}
 route :
     String
@@ -255,7 +419,8 @@ route label matches target (GraphDefinition g) =
         { g | routes = g.routes ++ [ { matches = matches, target = target, label = label } ] }
 
 
-{-| Fan-out: schedule *every* matching destination.
+{-| Adds one `connectWhen` edge from `from` for each predicate and target in
+`arms`, so that every target whose predicate holds is scheduled.
 -}
 branchAll :
     nodeId
@@ -266,7 +431,12 @@ branchAll from arms def =
     List.foldl (\( pred, to ) acc -> addEdgeDef (FanOutWhen from pred to) acc) def arms
 
 
-{-| Exclusive branch: schedule the first matching arm.
+{-| Adds a select group from `from`: when an instance of `from` completes, the
+arms are tried in order against the committed state and only the first that
+matches takes effect. If that arm is one made by `when` or `otherwise`, its
+node is scheduled. If it is one made by `finishWhen` or `endOtherwise`, the
+branch ends, which also stops the targets of every other edge from `from`. If
+no arm matches, the group schedules nothing.
 -}
 branch :
     nodeId
@@ -277,35 +447,44 @@ branch from arms =
     addEdgeDef (SelectGroup from arms)
 
 
-{-| A select arm routing to a node when the predicate holds.
+{-| Creates a `branch` arm that schedules the given node when the predicate
+holds.
 -}
 when : (state -> Bool) -> nodeId -> SelectArm nodeId state
 when =
     ArmTo
 
 
-{-| A select arm that always routes to a node (default branch).
+{-| Creates a `branch` arm that always matches and schedules the given node.
+Placed last, it is the default when no earlier arm matches.
 -}
 otherwise : nodeId -> SelectArm nodeId state
 otherwise =
     ArmTo (always True)
 
 
-{-| A select arm that always ends the branch (default terminal).
+{-| A `branch` arm that always matches and ends the branch. Placed last, it
+ends the branch when no earlier arm matches.
 -}
 endOtherwise : SelectArm nodeId state
 endOtherwise =
     ArmEnd (always True)
 
 
-{-| A select arm that ends the branch when the predicate holds.
+{-| Creates a `branch` arm that ends the branch when the predicate holds.
 -}
 finishWhen : (state -> Bool) -> SelectArm nodeId state
 finishWhen =
     ArmEnd
 
 
-{-| Mark a node terminal: reaching it ends its branch.
+{-| Marks the node `id` as an end of its branch: whenever an instance of it
+completes, no successor is scheduled from any of its edges.
+
+The node still runs, and successors its handler asks for with `Activate` or
+`Spawn` are still scheduled. The node also counts as a point where the graph
+terminates, for the `no-path-to-termination` warning that `compile` gives.
+
 -}
 endAt :
     nodeId
@@ -315,7 +494,12 @@ endAt id =
     addEdgeDef (Terminal id (always True))
 
 
-{-| End a branch from a node when the predicate holds.
+{-| Makes a completion of `from` end its branch when the predicate holds on the
+state that completion committed, as `endAt` does unconditionally.
+
+For the `no-path-to-termination` warning the node counts as terminating
+whatever the predicate, because `compile` does not evaluate predicates.
+
 -}
 endWhen :
     nodeId
@@ -326,6 +510,8 @@ endWhen from pred =
     addEdgeDef (Terminal from pred)
 
 
+{-| Appends `edge` to the graph's control edges.
+-}
 addEdgeDef :
     EdgeDefinition nodeId state
     -> GraphDefinition nodeId state update event effect
@@ -338,8 +524,20 @@ addEdgeDef edge (GraphDefinition g) =
 -- JOINS --------------------------------------------------------------------
 
 
-{-| A join that fires once *all* sources have completed. Fail-fast, letting
-remaining branches finish.
+{-| Adds a join that schedules `to`, once per fan-out group, when every instance
+of every source scheduled into that group has completed. With more than one
+source, each source must have had at least one instance in the group.
+
+Only a completion counts. A source instance that fails without being retried
+before the join fires fails the execution. One that leaves without completing
+or failing keeps the join from firing, and the execution fails once nothing
+else is left to run.
+
+The instances counted are those scheduled so far, so a branch that reaches a
+source later than the others can miss the join; `joinRegion` is the join for
+that case. Once the join has fired in a group, later completions and failures
+there are ignored.
+
 -}
 joinAll :
     List nodeId
@@ -350,7 +548,15 @@ joinAll sources to =
     addJoin sources AllCompleted to
 
 
-{-| A join that fires as soon as *any* one source completes.
+{-| Adds a join that schedules `to`, once per fan-out group, as soon as one
+source is done in that group. With several sources, a source is done when all
+its instances in the group have completed. With a single source, one completed
+instance is enough.
+
+A source instance that fails without being retried before then fails the
+execution. Once the join has fired in a group, later completions there are
+ignored.
+
 -}
 joinAny :
     List nodeId
@@ -361,7 +567,16 @@ joinAny sources to =
     addJoin sources AnyCompleted to
 
 
-{-| A join that fires once at least `n` of its sources have completed.
+{-| Adds a join that schedules `to`, once per fan-out group, as soon as `n`
+units are done in that group. With several sources a unit is a source, done
+when all its instances in the group have completed. With a single source a
+unit is one completed instance.
+
+`compile` rejects `n` less than 1 or greater than the number of sources
+listed. So over a single source, even one with many instances, only `n = 1` is
+accepted. A source instance that fails without being retried before the join
+fires fails the execution.
+
 -}
 joinAtLeast :
     Int
@@ -373,7 +588,30 @@ joinAtLeast n sources to =
     addJoin sources (AtLeast n) to
 
 
-{-| A join with an explicit failure policy and remaining-branch policy.
+{-| Adds a join with every policy given. `policy` says how many sources must be
+done, as `joinAll`, `joinAny` and `joinAtLeast` describe for its three values,
+and `failurePolicy` says what a source instance that fails without being
+retried does to the join.
+
+Two failure policies change what `policy` means. Under `WaitForAllThenFail`
+the join waits, whatever `policy` says, until every source instance in the
+group has completed or failed, and then fires if none failed and fails the
+execution if any did. Under `ContinueWithSuccesses` a failure is counted
+instead of being fatal. With `AllCompleted` the join waits until every source
+instance has completed or failed, and fires if at least one source is done in
+the sense `joinAny` gives. With `AnyCompleted` or `AtLeast n` it fires as soon
+as enough are done, and fails the execution only once every source instance
+has completed or failed without that.
+
+Under `WaitForAllThenFail`, and under `ContinueWithSuccesses` with
+`AllCompleted`, a join over more than one distinct source also needs every
+listed source to have had an instance in the group. Otherwise the join never
+decides, and the execution fails once nothing else is left to run, reporting an
+unsatisfiable join.
+
+`remaining` is recorded with the join, but no value of it changes how the join
+runs.
+
 -}
 joinWith :
     { sources : List nodeId
@@ -385,9 +623,103 @@ joinWith :
     -> GraphDefinition nodeId state update event effect
     -> GraphDefinition nodeId state update event effect
 joinWith spec (GraphDefinition g) =
-    GraphDefinition { g | joins = g.joins ++ [ JoinDefinition spec ] }
+    GraphDefinition
+        { g
+            | joins =
+                g.joins
+                    ++ [ JoinDefinition
+                            { sources = spec.sources
+                            , region = []
+                            , policy = spec.policy
+                            , failurePolicy = spec.failurePolicy
+                            , remaining = spec.remaining
+                            , to = spec.to
+                            }
+                       ]
+        }
 
 
+{-| Adds a join over a **fan-out region**, the nodes in `region`. It schedules
+`to`, once per fan-out group, when no instance of any region node is active or
+scheduled in that group and every one that was has completed.
+
+This is the join to use when each branch of a fan-out passes through more than
+one node before rejoining. An ordinary join counts the source instances
+scheduled into the group so far, and fires when those have all completed. If
+the branches reach the source at different times, the first to arrive can
+complete it alone and the join fires without the rest. A join fires at most
+once in a group, so the later branches never rejoin. A region join waits
+instead until the whole region is quiet in the group, so branches can move
+through it at different speeds.
+
+    graph
+        |> Superstep.joinRegion [ Fetch, Parse, Store ] Collect
+
+Every node in `region` is also a source of the join. As with `joinAll`, a
+region instance that fails without being retried before the join fires fails
+the execution. `joinRegionWith` takes the policies explicitly.
+
+-}
+joinRegion :
+    List nodeId
+    -> nodeId
+    -> GraphDefinition nodeId state update event effect
+    -> GraphDefinition nodeId state update event effect
+joinRegion region to =
+    joinRegionWith
+        { region = region
+        , policy = AllCompleted
+        , failurePolicy = FailFast
+        , remaining = LetBranchesFinish
+        , to = to
+        }
+
+
+{-| Adds a region join, as `joinRegion` describes, with every policy given.
+
+Under `WaitForAllThenFail` the join waits for the region to be quiet whatever
+the policy. Under every other failure policy only `AllCompleted` waits for
+that. `AnyCompleted` and `AtLeast n` fire as soon as enough region instances
+have completed, each instance counted on its own, although `compile` checks
+`n` against the number of nodes in `region`.
+
+`compile` rejects a region join whose `region` contains `to`, and one whose
+`remaining` is `DetachRemaining`. Apart from that rejection, `remaining` does
+not change how the join runs.
+
+-}
+joinRegionWith :
+    { region : List nodeId
+    , policy : JoinPolicy
+    , failurePolicy : JoinFailurePolicy nodeId
+    , remaining : RemainingBranchPolicy
+    , to : nodeId
+    }
+    -> GraphDefinition nodeId state update event effect
+    -> GraphDefinition nodeId state update event effect
+joinRegionWith spec (GraphDefinition g) =
+    GraphDefinition
+        { g
+            | joins =
+                g.joins
+                    ++ [ JoinDefinition
+                            -- Every region member is also a source, so region
+                            -- instances are counted as they are scheduled and
+                            -- as they finish.
+                            { sources = spec.region
+                            , region = spec.region
+                            , policy = spec.policy
+                            , failurePolicy = spec.failurePolicy
+                            , remaining = spec.remaining
+                            , to = spec.to
+                            }
+                       ]
+        }
+
+
+{-| Appends a join from `sources` into `to` under `policy`, failing fast and
+letting remaining branches finish.
+-}
 addJoin :
     List nodeId
     -> JoinPolicy
@@ -401,6 +733,7 @@ addJoin sources policy to (GraphDefinition g) =
                 g.joins
                     ++ [ JoinDefinition
                             { sources = sources
+                            , region = []
                             , policy = policy
                             , failurePolicy = FailFast
                             , remaining = LetBranchesFinish
@@ -414,7 +747,19 @@ addJoin sources policy to (GraphDefinition g) =
 -- COMPILED GRAPH -----------------------------------------------------------
 
 
-{-| The validated, indexed graph the runtime executes.
+{-| A graph definition that `compile` has checked and found no errors in,
+ready to be run.
+
+`compile` and `compileOrError` are the only ways to obtain one, so holding a
+`CompiledGraph` means the graph has a channel registry and at least one start
+rule, its node keys are distinct, everything its edges, routes, joins and start
+rules name is one of its nodes, and its joins and limits are well formed. The
+one exception is the failure handler a join's `RouteFailuresTo` names, which
+`compile` does not check. If it is not one of the graph's nodes, the run
+returns `Err (UnknownNode key)` when a failure is routed to it and the handler
+is due to run. A compiled graph also holds the node-key function it was
+compiled with, which `graphNodeKey` returns.
+
 -}
 type CompiledGraph nodeId state update event effect
     = CompiledGraph
@@ -438,16 +783,21 @@ type CompiledGraph nodeId state update event effect
 -- VALIDATION ---------------------------------------------------------------
 
 
-{-| The severity of a validation finding. `Error` blocks compilation; `Warning`
-does not.
+{-| How serious a validation finding is. An `Error` stops `compile` from
+producing a graph, and a `Warning` does not.
 -}
 type ValidationSeverity
     = Warning
     | Error
 
 
-{-| A single validation finding, with a stable `code`, a human-readable
-`message` and the offending node when applicable.
+{-| One problem `compile` found in a graph definition.
+
+`code` is a short fixed name for the kind of problem, and `compile` lists them
+all. `message` describes this instance of it in words. `node` is `Nothing` for
+a problem with the graph as a whole, and for duplicate node keys, where the
+key appears only in `message`.
+
 -}
 type alias ValidationFinding nodeId =
     { severity : ValidationSeverity
@@ -457,8 +807,12 @@ type alias ValidationFinding nodeId =
     }
 
 
-{-| The outcome of `compile`: the `compiled` graph (present iff there are no
-errors) alongside the `errors` and `warnings` found.
+{-| What `compile` found in a graph definition, and the compiled graph if
+there were no errors.
+
+`compiled` is `Nothing` exactly when `errors` is not empty. `warnings` are
+reported either way.
+
 -}
 type alias CompileResult nodeId state update event effect =
     { compiled : Maybe (CompiledGraph nodeId state update event effect)
@@ -467,8 +821,40 @@ type alias CompileResult nodeId state update event effect =
     }
 
 
-{-| Compile and validate. `compiled` is present iff there are no `Error`
-findings; warnings are always reported.
+{-| Checks a graph definition, with `nodeKey` as its node-key function, and
+compiles it if no check finds an error.
+
+These are the errors, by `code`:
+
+  - `no-channels`: `withChannels` was never called.
+  - `no-start`: the graph has no start rule.
+  - `duplicate-node-key`: two nodes give the same node key.
+  - `unknown-node`: an edge, route or join names a node the graph does not
+    have. A join's `RouteFailuresTo` handler is not checked, as
+    `CompiledGraph` explains.
+  - `unknown-start-node`: a start rule names a node the graph does not have.
+  - `empty-join`: a join has no sources.
+  - `unsatisfiable-join`: an `AtLeast n` join has `n` less than 1 or greater
+    than the number of sources listed.
+  - `join-region-contains-destination`: a region join's region contains its
+    destination.
+  - `join-region-detach`: a region join uses `DetachRemaining`.
+  - `non-positive-limit`: a runtime limit is zero or negative.
+
+These are the warnings:
+
+  - `unreachable-node`: no start rule leads to the node.
+  - `no-path-to-termination`: the node is reachable, but it neither ends a
+    branch nor leads to a node that does.
+
+The warnings follow control edges and joins with every predicate taken as
+true. They do not follow routes, the `Activate` and `Spawn` requests a handler
+makes, or a join's `RouteFailuresTo` handler, so a node reached only through
+those is reported unreachable.
+Only `endAt`, `endWhen`, `finishWhen` and `endOtherwise` mark a node as ending
+a branch. A node with no outgoing edges and no such mark is reported as having
+no path to termination.
+
 -}
 compile :
     (nodeId -> String)
@@ -521,7 +907,8 @@ compile nodeKey (GraphDefinition g) =
             }
 
 
-{-| Like `compile` but collapses to a `Result`, discarding warnings.
+{-| Checks and compiles a graph definition as `compile` does, returning the
+compiled graph or the error findings. Warnings are discarded.
 -}
 compileOrError :
     (nodeId -> String)
@@ -540,6 +927,10 @@ compileOrError nodeKey def =
             Err result.errors
 
 
+{-| Builds the compiled graph from a definition that has passed every check.
+Nodes are indexed by node key, control edges and joins by the node key of each
+source, and join destinations are collected into a set.
+-}
 buildCompiled :
     (nodeId -> String)
     -> Registry state update
@@ -617,6 +1008,8 @@ buildCompiled nodeKey channels g =
         }
 
 
+{-| Returns a `no-channels` error when the definition has no channel registry.
+-}
 checkChannels : Maybe (Registry state update) -> List (ValidationFinding nodeId)
 checkChannels channels =
     case channels of
@@ -632,6 +1025,8 @@ checkChannels channels =
             ]
 
 
+{-| Returns a `no-start` error when the definition has no start rule.
+-}
 checkStarts : List (StartRule nodeId state) -> List (ValidationFinding nodeId)
 checkStarts starts =
     if List.isEmpty starts then
@@ -646,6 +1041,9 @@ checkStarts starts =
         []
 
 
+{-| Returns a `duplicate-node-key` error for each node key shared by more than
+one node, saying how many share it.
+-}
 checkDuplicateKeys :
     (nodeId -> String)
     -> List (Node nodeId state update event effect)
@@ -676,6 +1074,9 @@ checkDuplicateKeys nodeKey nodes =
             )
 
 
+{-| Returns an `unknown-node` error for each node an edge names that the graph
+does not have, whether as source or target.
+-}
 checkEdgeRefs :
     (nodeId -> String)
     -> (nodeId -> Bool)
@@ -700,6 +1101,8 @@ checkEdgeRefs nodeKey keyExists edges =
         edges
 
 
+{-| Returns the nodes the arms of a select group can schedule, in order.
+-}
 armTargets : List (SelectArm nodeId state) -> List nodeId
 armTargets arms =
     List.filterMap
@@ -714,6 +1117,18 @@ armTargets arms =
         arms
 
 
+{-| Returns the errors in each join: sources or a destination that the graph
+does not have, no sources, an `AtLeast n` that its sources cannot meet, and,
+for a region join, a region containing the destination or a `DetachRemaining`
+policy.
+
+The handler a `RouteFailuresTo` policy names is not checked, so an unknown one
+compiles.
+
+`DetachRemaining` is rejected on a region join even though no remaining-branch
+policy changes how a join runs.
+
+-}
 checkJoinRefs :
     (nodeId -> String)
     -> (nodeId -> Bool)
@@ -764,12 +1179,55 @@ checkJoinRefs nodeKey keyExists joins =
 
                         _ ->
                             []
+                region =
+                    Edge.joinRegion join
+
+                destKey =
+                    nodeKey (Edge.joinDestination join)
+
+                regionFindings =
+                    if List.isEmpty region then
+                        []
+
+                    else
+                        List.concat
+                            [ if List.member (Edge.joinDestination join) region then
+                                [ { severity = Error
+                                  , code = "join-region-contains-destination"
+                                  , message =
+                                        "region join into '"
+                                            ++ destKey
+                                            ++ "' lists its own destination as a region member"
+                                  , node = Just (Edge.joinDestination join)
+                                  }
+                                ]
+
+                              else
+                                []
+                            , case Edge.joinRemaining join of
+                                DetachRemaining ->
+                                    [ { severity = Error
+                                      , code = "join-region-detach"
+                                      , message =
+                                            "region join into '"
+                                                ++ destKey
+                                                ++ "' cannot use DetachRemaining"
+                                      , node = Just (Edge.joinDestination join)
+                                      }
+                                    ]
+
+                                _ ->
+                                    []
+                            ]
             in
-            refFindings ++ emptyFindings ++ policyFindings
+            refFindings ++ emptyFindings ++ policyFindings ++ regionFindings
         )
         joins
 
 
+{-| Returns an `unknown-node` error for each route whose target the graph does
+not have, naming the route by its label.
+-}
 checkRouteRefs :
     (nodeId -> String)
     -> (nodeId -> Bool)
@@ -781,6 +1239,9 @@ checkRouteRefs nodeKey keyExists routes =
         routes
 
 
+{-| Returns an `unknown-start-node` error for each start rule whose node the
+graph does not have.
+-}
 checkStartRefs :
     (nodeId -> Bool)
     -> List (StartRule nodeId state)
@@ -814,6 +1275,9 @@ checkStartRefs keyExists starts =
         starts
 
 
+{-| Returns an `unknown-node` error for each of `ids` that the graph does not
+have, with `context` saying what referred to it.
+-}
 missingRefs :
     (nodeId -> String)
     -> (nodeId -> Bool)
@@ -837,6 +1301,9 @@ missingRefs nodeKey keyExists context ids =
         ids
 
 
+{-| Returns a `non-positive-limit` error for each limit that is zero or
+negative. A `maxSupersteps` of `Nothing` is no limit, and is not checked.
+-}
 checkLimits : RuntimeLimits -> List (ValidationFinding nodeId)
 checkLimits limits =
     let
@@ -865,8 +1332,14 @@ checkLimits limits =
         ]
 
 
-{-| Reachability: warn about nodes unreachable from a start, and nodes with no
-path to termination.
+{-| Returns the `unreachable-node` and `no-path-to-termination` warnings, as
+`compile` describes them.
+
+Both are breadth-first searches over the same graph of control edges and join
+edges. The first searches forward from every start node. The second searches
+backward from every node that ends a branch, and is reported only for nodes
+the first reached.
+
 -}
 reachabilityWarnings :
     (nodeId -> String)
@@ -880,7 +1353,8 @@ reachabilityWarnings nodeKey g =
         allKeys =
             List.map (\n -> keyOf n.id) g.nodes
 
-        -- forward adjacency ignoring predicates
+        -- Every predicate is taken as true, and a join counts as an edge from
+        -- each source to the destination.
         forward : Dict String (List String)
         forward =
             List.foldl
@@ -942,7 +1416,7 @@ reachabilityWarnings nodeKey g =
                         }
                     )
 
-        -- nodes that can terminate directly
+        -- Only an explicit end counts. A node with no outgoing edges does not.
         terminalKeys =
             g.edges
                 |> List.filterMap
@@ -985,6 +1459,8 @@ reachabilityWarnings nodeKey g =
     unreachable ++ stuck
 
 
+{-| Tells whether a select arm is one that ends the branch.
+-}
 isArmEnd : SelectArm nodeId state -> Bool
 isArmEnd arm =
     case arm of
@@ -995,11 +1471,16 @@ isArmEnd arm =
             False
 
 
+{-| Adds an edge from `from` to `to` in an adjacency map keyed by node key.
+-}
 addAdj : String -> String -> Dict String (List String) -> Dict String (List String)
 addAdj from to dict =
     Dict.update from (\ms -> Just (to :: Maybe.withDefault [] ms)) dict
 
 
+{-| Returns the adjacency map with every edge reversed. The list of keys is
+ignored.
+-}
 invertAdj : List String -> Dict String (List String) -> Dict String (List String)
 invertAdj _ forward =
     Dict.foldl
@@ -1010,11 +1491,17 @@ invertAdj _ forward =
         forward
 
 
+{-| Returns every node key reachable in `adj` from `seeds`, the seeds
+included.
+-}
 bfs : Dict String (List String) -> Set String -> Set String
 bfs adj seeds =
     bfsHelp adj (Set.toList seeds) seeds
 
 
+{-| Returns `visited` extended by everything reachable from `frontier`. Every
+key in `frontier` is already in `visited`.
+-}
 bfsHelp : Dict String (List String) -> List String -> Set String -> Set String
 bfsHelp adj frontier visited =
     case frontier of
@@ -1038,35 +1525,36 @@ bfsHelp adj frontier visited =
 -- ACCESSORS ----------------------------------------------------------------
 
 
-{-| The stable node-key function baked into a compiled graph.
+{-| Returns the node-key function the graph was compiled with.
 -}
 graphNodeKey : CompiledGraph nodeId state update event effect -> (nodeId -> String)
 graphNodeKey (CompiledGraph c) =
     c.nodeKey
 
 
-{-| The version stamped on a compiled graph.
+{-| Returns the version the graph was created with by `empty`.
 -}
 graphVersion : CompiledGraph nodeId state update event effect -> GraphVersion
 graphVersion (CompiledGraph c) =
     c.version
 
 
-{-| The runtime limits of a compiled graph.
+{-| Returns the graph's runtime limits.
 -}
 graphLimits : CompiledGraph nodeId state update event effect -> RuntimeLimits
 graphLimits (CompiledGraph c) =
     c.limits
 
 
-{-| The channel registry of a compiled graph.
+{-| Returns the graph's channel registry.
 -}
 graphChannels : CompiledGraph nodeId state update event effect -> Registry state update
 graphChannels (CompiledGraph c) =
     c.channels
 
 
-{-| Look up a node definition by its stable key.
+{-| Returns the node with the given node key, or `Nothing` if the graph has
+none.
 -}
 lookupNode :
     CompiledGraph nodeId state update event effect
@@ -1076,63 +1564,70 @@ lookupNode (CompiledGraph c) key =
     Dict.get key c.nodes
 
 
-{-| The compiled outgoing routing for a node key (empty if the node has none).
+{-| Returns the control edges out of the node with the given node key,
+indexed for evaluation. A node with no control edges, or a key the graph does
+not have, gives `Superstep.Edge.emptyOutgoing`.
 -}
 outgoingOf : CompiledGraph nodeId state update event effect -> String -> Outgoing nodeId state
 outgoingOf (CompiledGraph c) key =
     Dict.get key c.outgoing |> Maybe.withDefault Edge.emptyOutgoing
 
 
-{-| The joins for which the given node key is a source.
+{-| Returns the joins that have the node with the given node key as a source,
+in the order they were added. For a region join, every node in its region is a
+source.
 -}
 joinsFrom : CompiledGraph nodeId state update event effect -> String -> List (JoinDefinition nodeId)
 joinsFrom (CompiledGraph c) key =
     Dict.get key c.joinsBySource |> Maybe.withDefault []
 
 
-{-| Whether the given node key is the destination of any join.
+{-| Tells whether the node with the given node key is the destination of any
+join.
 -}
 isJoinDestination : CompiledGraph nodeId state update event effect -> String -> Bool
 isJoinDestination (CompiledGraph c) key =
     Set.member key c.joinDestinations
 
 
-{-| The start rules of a compiled graph.
+{-| Returns the graph's start rules, in the order they were added.
 -}
 startRules : CompiledGraph nodeId state update event effect -> List (StartRule nodeId state)
 startRules (CompiledGraph c) =
     c.starts
 
 
-{-| The node ids in definition order.
+{-| Returns the graph's node ids in the order the nodes were added.
 -}
 nodeOrder : CompiledGraph nodeId state update event effect -> List nodeId
 nodeOrder (CompiledGraph c) =
     c.order
 
 
-{-| All edges of a compiled graph.
+{-| Returns the graph's control edges, in the order they were added.
 -}
 allEdges : CompiledGraph nodeId state update event effect -> List (EdgeDefinition nodeId state)
 allEdges (CompiledGraph c) =
     c.edges
 
 
-{-| All event routes of a compiled graph, in declaration order.
+{-| Returns the graph's routes, in the order they were added.
 -}
 allRoutes : CompiledGraph nodeId state update event effect -> List (Edge.RouteDefinition nodeId event)
 allRoutes (CompiledGraph c) =
     c.routes
 
 
-{-| All joins of a compiled graph.
+{-| Returns the graph's joins, in the order they were added.
 -}
 allJoins : CompiledGraph nodeId state update event effect -> List (JoinDefinition nodeId)
 allJoins (CompiledGraph c) =
     c.joins
 
 
-{-| All node keys of a compiled graph.
+{-| Returns the graph's node keys ordered by `String` comparison, which compares
+character codes, so "Zeta" sorts before "alpha". This is not the order the
+nodes were added; `nodeOrder` gives that.
 -}
 nodeKeys : CompiledGraph nodeId state update event effect -> List String
 nodeKeys (CompiledGraph c) =

@@ -1,8 +1,31 @@
 module MonitorTests exposing (suite)
 
-{-| The long-lived example, driven headlessly: a server-shaped execution that
-rests at `Listening`, reacts to routed heartbeats, re-arms deadline timers,
-publishes internal alerts, and shuts down cleanly.
+{-| Tests that an execution which is meant to stay alive, rather than run to an
+end, rests, reacts and stops as intended. The execution is `Example.Monitor`, a
+watchdog that expects heartbeats and raises an alert when its deadline passes
+without one.
+
+Such an execution is correct only if it settles into waiting instead of
+completing. It is `Listening` when it has active instances, no effect result
+outstanding and no interrupt. The tests run it with no host: each one starts
+the execution, feeds it inputs directly, and reads its status, state, pending
+timers and effects, and active instances.
+
+They establish four things. After the start the execution is `Listening`, with
+one timer requested and both nodes active. Two heartbeats are both recorded and
+leave one pending timer, so asking for the deadline again replaces it rather
+than adding another. Firing the deadline records one alert from `"watchdog"`
+and leaves one `NotifyOps` effect pending with the status `WaitingForEffects`,
+and feeding back that effect's result returns the execution to `Listening` with
+one pending timer. A heartbeat followed by `Shutdown` leaves the execution
+`Completed`, with `shutdown` set and nothing active.
+
+They do not cover the firing of a deadline timer that a heartbeat has replaced,
+events that arrive while a notification is outstanding, a second missed
+deadline, anything fed after `Shutdown`, or the length of the deadline. That the
+execution never completes without `Shutdown` is shown only by its status right
+after the start.
+
 -}
 
 import Example.Monitor as M exposing (Event(..))
@@ -12,6 +35,10 @@ import Superstep.Runtime as Runtime exposing (ExecutionStatus(..), RuntimeInput(
 import Test exposing (Test, describe, test)
 
 
+{-| Returns the reduction of starting the monitor under the execution id
+`"monitor"`, or a message saying why the graph did not compile or the start was
+rejected.
+-}
 start : Result String (Runtime.Reduction M.NodeId M.State M.Event M.Effect)
 start =
     case M.compiledGraph of
@@ -23,6 +50,10 @@ start =
                 |> Result.mapError Runtime.runtimeErrorToString
 
 
+{-| Returns the reduction of feeding `input` to the execution in `acc`, so that
+inputs can be chained in a pipeline after `start`. An error in `acc` is passed
+on unchanged, and the engine's rejection of `input` becomes a message.
+-}
 feed : RuntimeInput M.Event -> Result String (Runtime.Reduction M.NodeId M.State M.Event M.Effect) -> Result String (Runtime.Reduction M.NodeId M.State M.Event M.Effect)
 feed input acc =
     case ( acc, M.compiledGraph ) of
@@ -37,6 +68,13 @@ feed input acc =
             Err "graph did not compile"
 
 
+{-| The monitor's tests: its resting state after the start, heartbeats, a
+missed deadline and its acknowledgement, and shutdown.
+
+The first test's description says the monitor never completes on its own. What
+it checks is the status right after the start.
+
+-}
 suite : Test
 suite =
     describe "Heartbeat monitor (long-lived, server-shaped)"

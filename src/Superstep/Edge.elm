@@ -2,38 +2,94 @@ module Superstep.Edge exposing
     ( EdgeDefinition(..), SelectArm(..), edgeSource
     , RouteDefinition
     , JoinDefinition(..), JoinPolicy(..), JoinFailurePolicy(..), RemainingBranchPolicy(..)
-    , joinSources, joinDestination, joinPolicy, joinFailurePolicy, joinRemaining
+    , joinSources, joinRegion, joinDestination, joinPolicy, joinFailurePolicy, joinRemaining
     , Outgoing, emptyOutgoing, addEdge, routeOutgoing, RouteResult
     )
 
-{-| Edges are explicit, inspectable data. They are evaluated only **after** the
-state updates of a superstep have been committed, so routing always observes a
-consistent snapshot (design §7).
+{-| This module declares a graph's control flow as data, so that it can be
+indexed before a run, evaluated during one, and walked to draw or check the
+graph, rather than being hidden inside node functions.
 
-Two conditional shapes exist, matching the two well-defined semantics for
-multiple matching branches (design §7.2):
+A node is one step of the graph, and an instance is one run of a node. What
+happens after an instance is decided by two kinds of declaration, control edges
+and joins, which act at different moments. A third kind, routes, delivers
+events.
 
-  - **fan-out** (`FanOutWhen`): schedule every matching destination;
-  - **select** (`SelectGroup`): choose the first matching arm by order.
+A _control edge_ (`EdgeDefinition`) leads out of a source node and is evaluated
+when an instance of that node completes. The engine in `Superstep.Runtime` runs
+instances in supersteps: a _superstep_ is one round in which a batch of
+instances all run against the same snapshot of the state. The engine evaluates
+control edges only after the whole superstep's state updates have been
+committed, so a predicate always sees the state that the completion produced.
+Where several conditional edges could be taken, a fan-out edge is judged on its
+own, so every one whose predicate holds is taken, while a select group takes
+only the first of its arms, in order, whose predicate holds.
 
-Joins are scheduling barriers and are modelled separately from edges because
-their source is a set and they carry policy.
+A _branch_ is the chain of instances that follows from one scheduling: an
+instance, the successors it schedules, their successors, and so on. An edge or
+an arm can also _end the branch_, which means that none of the destinations of
+the control edges out of that completion is scheduled.
+
+A _route_ (`RouteDefinition`) delivers events to nodes. It is not triggered by
+an instance finishing. It reaches only instances that are already active, and
+never creates one.
+
+A _join_ (`JoinDefinition`) schedules its destination once enough of a set of
+source branches have finished, rather than on any one of them. It is kept apart
+from the edges because its source is a set of nodes rather than one node, and
+because it carries policies saying when it fires and what a failure means.
+
+This module holds the declarations and evaluates control edges against a state.
+When that evaluation happens, and what routes and joins do, is decided by the
+engine; the meanings given below are the ones it applies.
+
+
+# Control edges
 
 @docs EdgeDefinition, SelectArm, edgeSource
+
+
+# Routes
+
 @docs RouteDefinition
+
+
+# Joins
+
 @docs JoinDefinition, JoinPolicy, JoinFailurePolicy, RemainingBranchPolicy
-@docs joinSources, joinDestination, joinPolicy, joinFailurePolicy, joinRemaining
+@docs joinSources, joinRegion, joinDestination, joinPolicy, joinFailurePolicy, joinRemaining
+
+
+# Evaluating control edges
+
+All the control edges out of one node, gathered into an `Outgoing` and evaluated
+together.
+
 @docs Outgoing, emptyOutgoing, addEdge, routeOutgoing, RouteResult
 
 -}
 
 
-{-| A routing edge out of a source node.
+{-| A control edge out of a source node. The source is the first argument of
+every constructor.
 
-  - `DirectEdge from to` — always schedule `to`.
-  - `FanOutWhen from pred to` — schedule `to` if `pred` holds (independent).
-  - `Terminal from pred` — end the branch if `pred` holds.
-  - `SelectGroup from arms` — first matching arm wins (exclusive branch).
+Control edges are followed only when an instance of the source node completes,
+and not when that completion ends its branch, through a `Terminal` edge whose
+predicate holds or a matching `ArmEnd` arm, or when the node's reaction carries
+`EndBranch` (from `Superstep.Node`).
+
+`DirectEdge` schedules its destination whenever the control edges are followed.
+
+`FanOutWhen` schedules its destination when its predicate holds.
+
+`Terminal` ends the branch when its predicate holds. When a branch ends, the
+engine schedules none of the destinations of any control edge out of that
+completion, including those whose predicates hold. Successors that the node's
+reaction asked for directly are still scheduled, unless the reaction also
+carries `EndBranch`, in which case nothing is scheduled.
+
+`SelectGroup` takes the first of its arms, in list order, whose predicate holds,
+and does nothing when none does.
 
 -}
 type EdgeDefinition nodeId state
@@ -43,15 +99,23 @@ type EdgeDefinition nodeId state
     | SelectGroup nodeId (List (SelectArm nodeId state))
 
 
-{-| An arm of a `SelectGroup`. `ArmTo` routes to a node; `ArmEnd` terminates.
-`Superstep.otherwise`/`Superstep.endOtherwise` are arms with an always-true predicate.
+{-| One arm of a `SelectGroup`: a predicate, and what happens when this is the
+first arm in the group whose predicate holds.
+
+`ArmTo` schedules the node it names. `ArmEnd` ends the branch, with the same
+effect as a `Terminal` edge whose predicate holds.
+
+An arm whose predicate is `always True` matches whenever it is reached, so
+placed last it is the group's fallback. `Superstep.otherwise` and
+`Superstep.endOtherwise` are such arms.
+
 -}
 type SelectArm nodeId state
     = ArmTo (state -> Bool) nodeId
     | ArmEnd (state -> Bool)
 
 
-{-| The source node an edge routes out of.
+{-| Returns the node that `edge` leads out of.
 -}
 edgeSource : EdgeDefinition nodeId state -> nodeId
 edgeSource edge =
@@ -73,11 +137,16 @@ edgeSource edge =
 -- EVENT ROUTING ------------------------------------------------------------
 
 
-{-| An event-routing edge: deliver matching external (or `Publish`ed) events
-to the **active** instances of `target`. Routing is how long-lived nodes hear
-about the world; it never activates an inactive node (activation comes from
-start rules and control edges). The predicate cannot be visualised, so
-`label` names it in diagrams.
+{-| A route, which sends the events that `matches` accepts to the node `target`.
+
+An event, whether it comes from outside the execution or was published by a
+node, goes to every active instance of `target` when `matches` holds for it. A
+route never activates a node, so an event that reaches no active instance
+through any route is dropped.
+
+`label` names the route wherever it is drawn or reported, since the predicate
+itself cannot be shown.
+
 -}
 type alias RouteDefinition nodeId event =
     { matches : event -> Bool
@@ -90,13 +159,44 @@ type alias RouteDefinition nodeId event =
 -- JOINS --------------------------------------------------------------------
 
 
-{-| A join barrier: a destination `to` that waits on a set of `sources`,
-combined with the policy governing when it fires and how failures and
-still-running branches are handled.
+{-| A join: a destination node that is scheduled once enough of a set of source
+branches have finished, together with the policies that say when that is and
+what a failure does.
+
+The engine applies a join separately within each _fan-out group_. A fan-out
+group is the set of branches opened by one instance that scheduled two or more
+successors, so a join brings together the branches of one fan-out and never
+mixes them with those of another. A successor scheduled on its own stays in the
+group of the instance that scheduled it, and start nodes are placed in a group
+of their own, the root group. Each instance of a source node scheduled into
+the group is registered with the join, and the policies are judged against the
+registered instances. Once the join has fired, failed, or routed its failures,
+it is finished for that group, and anything that reaches it afterwards is
+ignored.
+
+`region` is `[]` for an ordinary join. A non-empty region makes a _region join_.
+An ordinary join can only judge the instances registered so far, which is right
+when a whole fan-out is scheduled in one superstep, but not when a branch passes
+through several nodes before it rejoins, because the later instances of that
+branch are registered too late. A region join also waits for the region to be
+_quiescent_: no instance of any region node is active or scheduled in the
+group. Wherever the join waits for everything, which is under `AllCompleted`
+and under the failure policies that wait for every source to resolve, it
+requires quiescence in addition to every registered instance having completed,
+or under those failure policies resolved. A region instance suspended on an
+interrupt is neither active nor scheduled, but it has not resolved, so it still
+holds the join. `AnyCompleted` and `AtLeast n` still fire as early as they
+otherwise would. Only instances of the nodes in `sources` are registered, so a
+region join lists its region nodes among its sources, as `Superstep.joinRegion`
+does.
+
+`remaining` is never acted on; see `RemainingBranchPolicy`.
+
 -}
 type JoinDefinition nodeId
     = JoinDefinition
         { sources : List nodeId
+        , region : List nodeId
         , policy : JoinPolicy
         , failurePolicy : JoinFailurePolicy nodeId
         , remaining : RemainingBranchPolicy
@@ -104,8 +204,23 @@ type JoinDefinition nodeId
         }
 
 
-{-| When a join fires: on all sources completing, on any one, or on at least
-`n`.
+{-| When a join fires, as a count of completed sources.
+
+What counts as one source depends on the join. When it names more than one
+distinct source node, each node is one source, and has completed only when every
+instance of it registered with the join has completed. When it names a single
+node, or is a region join, each registered instance is one source.
+
+`AllCompleted` fires when every source has completed, and never while none is
+registered. `AnyCompleted` fires on the first completed source. `AtLeast n`
+fires once `n` sources have completed; compiling a graph rejects an `n` that is
+less than 1 or greater than the number of entries in the join's sources.
+
+The failure policy can override these rules. Under `WaitForAllThenFail` the
+join policy is not consulted, and the join fires only once every source has
+resolved and none has failed. Under `ContinueWithSuccesses`, `AllCompleted`
+fires once every source has resolved and at least one has completed.
+
 -}
 type JoinPolicy
     = AllCompleted
@@ -113,8 +228,27 @@ type JoinPolicy
     | AtLeast Int
 
 
-{-| What a join does when a source branch fails: fail immediately, wait for the
-rest then fail, continue with the successes, or route the failure elsewhere.
+{-| What a join does when a source fails. A source has _resolved_ once it has
+either completed or failed without being retried, and a join that fails makes
+the execution fail.
+
+`FailFast` fails the join as soon as any registered instance has failed without
+being retried, unless the completed sources already meet the join policy, in
+which case it fires.
+
+`WaitForAllThenFail` waits until every source has resolved, whatever the join
+policy, and then fires if none failed and fails otherwise.
+
+`ContinueWithSuccesses` never fails the join early because of a failure; a
+failed source only counts towards every source having resolved. Under
+`AnyCompleted` or `AtLeast n` it fires as soon as the completed sources meet
+the policy. Under `AllCompleted` it waits until every source has resolved and
+fires if at least one completed. In each case it fails once every source has
+resolved without that happening.
+
+`RouteFailuresTo` decides as `FailFast` does, but where `FailFast` would fail
+the join it schedules the named node, once, in place of the destination.
+
 -}
 type JoinFailurePolicy nodeId
     = FailFast
@@ -123,8 +257,15 @@ type JoinFailurePolicy nodeId
     | RouteFailuresTo nodeId
 
 
-{-| What happens to source branches still running once a join has fired: let
-them finish, cancel them, or detach them to run independently.
+{-| What a join declares should happen to source branches that are still
+running when it fires.
+
+The engine never reads this value. Whichever constructor is given, branches
+still running carry on as if `LetBranchesFinish` had been given:
+`CancelRemaining` cancels nothing, and `DetachRemaining` detaches nothing. The
+value appears in the description `Superstep.Topology` gives of a graph, and
+compiling a graph rejects `DetachRemaining` on a region join.
+
 -}
 type RemainingBranchPolicy
     = LetBranchesFinish
@@ -132,35 +273,44 @@ type RemainingBranchPolicy
     | DetachRemaining
 
 
-{-| The source nodes a join waits on.
+{-| Returns the source nodes of a join.
 -}
 joinSources : JoinDefinition nodeId -> List nodeId
 joinSources (JoinDefinition j) =
     j.sources
 
 
-{-| The destination node a join routes to once it fires.
+{-| Returns the region nodes of a region join, or `[]` for an ordinary join. See
+`JoinDefinition` for what a region changes.
+-}
+joinRegion : JoinDefinition nodeId -> List nodeId
+joinRegion (JoinDefinition j) =
+    j.region
+
+
+{-| Returns the node a join schedules when it fires.
 -}
 joinDestination : JoinDefinition nodeId -> nodeId
 joinDestination (JoinDefinition j) =
     j.to
 
 
-{-| The firing policy of a join.
+{-| Returns the policy that says when a join fires.
 -}
 joinPolicy : JoinDefinition nodeId -> JoinPolicy
 joinPolicy (JoinDefinition j) =
     j.policy
 
 
-{-| The failure-handling policy of a join.
+{-| Returns the policy that says what a join does when a source fails.
 -}
 joinFailurePolicy : JoinDefinition nodeId -> JoinFailurePolicy nodeId
 joinFailurePolicy (JoinDefinition j) =
     j.failurePolicy
 
 
-{-| The remaining-branch policy of a join.
+{-| Returns the policy a join declares for branches still running when it
+fires, which the engine never acts on.
 -}
 joinRemaining : JoinDefinition nodeId -> RemainingBranchPolicy
 joinRemaining (JoinDefinition j) =
@@ -171,7 +321,13 @@ joinRemaining (JoinDefinition j) =
 -- COMPILED OUTGOING ROUTING ------------------------------------------------
 
 
-{-| The merged routing for one source node, indexed for fast evaluation.
+{-| Every control edge out of one node, sorted by kind so that they can be
+evaluated together.
+
+Each list keeps the edges of its kind in the order they were added. `selects`
+holds one entry per select group, each with its arms in order, and `terminals`
+holds the predicates of the `Terminal` edges.
+
 -}
 type alias Outgoing nodeId state =
     { direct : List nodeId
@@ -181,14 +337,19 @@ type alias Outgoing nodeId state =
     }
 
 
-{-| The empty outgoing routing, before any edges are folded in.
+{-| The control edges of a node with none: it schedules nothing and never ends
+the branch.
 -}
 emptyOutgoing : Outgoing nodeId state
 emptyOutgoing =
     { direct = [], fanout = [], selects = [], terminals = [] }
 
 
-{-| Fold one edge into a node's compiled outgoing routing.
+{-| Adds `edge` to `out`, after any edges of the same kind already there.
+
+The source of `edge` is not looked at, so every edge added to one `Outgoing`
+should lead out of the same node.
+
 -}
 addEdge : EdgeDefinition nodeId state -> Outgoing nodeId state -> Outgoing nodeId state
 addEdge edge out =
@@ -206,9 +367,14 @@ addEdge edge out =
             { out | selects = out.selects ++ [ arms ] }
 
 
-{-| The outcome of evaluating a node's outgoing routing against committed state.
-`targets` are the node ids to schedule next; `ended` is True when an explicit
-terminal arm/edge fired.
+{-| What a node's control edges decide for one state.
+
+`targets` are the nodes to schedule, in order, and can name a node more than
+once. `ended` is `True` when a `Terminal` edge's predicate held or a select
+group's first matching arm was an `ArmEnd`. `targets` is filled in whether or
+not `ended` is set, so a caller that honours the end of a branch must discard
+them itself.
+
 -}
 type alias RouteResult nodeId =
     { targets : List nodeId
@@ -216,8 +382,14 @@ type alias RouteResult nodeId =
     }
 
 
-{-| Evaluate a node's compiled outgoing routing against the committed state,
-producing the next targets to schedule and whether the branch ended.
+{-| Evaluates every control edge in `out` against `state`, and returns the nodes
+to schedule and whether the branch ended.
+
+The targets are every direct destination, then every fan-out destination whose
+predicate holds, then the node named by the first matching arm of each select
+group, each part in the order its edges were added. A select group whose first
+matching arm is an `ArmEnd`, or in which no arm matches, adds no target.
+
 -}
 routeOutgoing : Outgoing nodeId state -> state -> RouteResult nodeId
 routeOutgoing out state =
@@ -234,8 +406,7 @@ routeOutgoing out state =
             List.filterMap identity selectOutcomes
 
         selectEnded =
-            -- a select group that matched an ArmEnd (represented as a matched
-            -- arm producing Nothing target but consuming the group)
+            -- A matched arm with no target is an ArmEnd.
             List.any (\( matched, target ) -> matched && target == Nothing)
                 (List.map (firstArmTagged state) out.selects)
 
@@ -247,16 +418,16 @@ routeOutgoing out state =
     }
 
 
-{-| First matching arm of a select group → its target node id (Nothing if the
-matched arm is an `ArmEnd`, or if no arm matches).
+{-| Returns the node named by the first arm in `arms` whose predicate holds for
+`state`, or `Nothing` if that arm is an `ArmEnd` or no arm matches.
 -}
 firstArm : state -> List (SelectArm nodeId state) -> Maybe nodeId
 firstArm state arms =
     Tuple.second (firstArmTagged state arms)
 
 
-{-| As `firstArm`, but also reports whether *any* arm matched, so a matched
-`ArmEnd` (target Nothing) can be distinguished from "no arm matched".
+{-| Returns the answer `firstArm` gives, paired with whether any arm matched,
+which is what tells a matched `ArmEnd` apart from no match at all.
 -}
 firstArmTagged : state -> List (SelectArm nodeId state) -> ( Bool, Maybe nodeId )
 firstArmTagged state arms =
